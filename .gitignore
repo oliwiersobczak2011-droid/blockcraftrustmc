@@ -1,0 +1,7 @@
+# Compiled files and the finished game
+/target/
+/dist/
+
+# Your own worlds and settings from "cargo run"
+/data/saves/
+/data/settings.txt

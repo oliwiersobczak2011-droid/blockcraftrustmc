@@ -1,0 +1,60 @@
+# Builds the game on GitHub's computers after every push and publishes it as a
+# release. The launcher downloads the newest release.
+name: Build game
+
+on:
+  push:
+    branches: [main, master]
+  # Lets you start a build by hand on the Actions page.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# A newer push replaces a build that is still running.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Update Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+
+      # Keeps compiled Bevy between builds, so later builds are much faster.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+        env:
+          # Shown on the main menu.
+          BLOCKCRAFT_BUILD: ${{ github.run_number }}
+
+      - name: Package and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $found = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1
+          $version = $found.Matches[0].Groups[1].Value
+          $tag = "v$version-build$env:GITHUB_RUN_NUMBER"
+          if ($env:GITHUB_RUN_ATTEMPT -ne "1") { $tag = "$tag.$env:GITHUB_RUN_ATTEMPT" }
+
+          New-Item -ItemType Directory -Force package/data | Out-Null
+          Copy-Item target/release/blockcraft.exe package/
+          Copy-Item data/textures package/data/textures -Recurse
+          Copy-Item Launcher.bat, launcher.ps1 package/
+          Set-Content package/launcher.cfg $env:GITHUB_REPOSITORY -Encoding ascii
+          Set-Content package/version.txt $tag -Encoding ascii
+          Compress-Archive -Path package/* -DestinationPath blockcraft-windows.zip
+
+          gh release create $tag blockcraft-windows.zip --title $tag --notes "Built from commit $env:GITHUB_SHA" --target $env:GITHUB_SHA --latest

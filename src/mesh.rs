@@ -1,0 +1,470 @@
+//! Turns blocks into triangles, with shading baked into the corner colours.
+//! No Bevy here.
+
+use crate::{
+    atlas,
+    light::Light,
+    world::{Block, CHUNK, SIZE_X, SIZE_Y, SIZE_Z, World},
+};
+
+/// Nothing is darker than this.
+const DARKEST: f32 = 0.04;
+/// Colours of the light from the night sky and from torches.
+const NIGHT_SKY: [f32; 3] = [0.20, 0.23, 0.32];
+const LAMP: [f32; 3] = [1.0, 0.88, 0.66];
+/// Darkening of corners, from "boxed in" to "open".
+const CORNERS: [f32; 4] = [0.5, 0.68, 0.84, 1.0];
+
+/// Choices that change how the world looks.
+#[derive(Clone, Copy)]
+pub struct Style {
+    /// Blocks whose textures have holes, indexed by block number.
+    pub see_through: [bool; Block::COUNT],
+    /// Dark corners and sides, and shade under roofs and trees. When off, all
+    /// blocks are evenly lit by day.
+    pub shadows: bool,
+    pub night: bool,
+}
+
+#[derive(Default)]
+pub struct MeshData {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub colors: Vec<[f32; 4]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+}
+
+/// Neighbour direction, brightness, and four corners (counter-clockwise).
+const FACES: [([i32; 3], f32, [[f32; 3]; 4]); 6] = [
+    (
+        [1, 0, 0],
+        0.80,
+        [[1., 0., 0.], [1., 1., 0.], [1., 1., 1.], [1., 0., 1.]],
+    ),
+    (
+        [-1, 0, 0],
+        0.80,
+        [[0., 0., 1.], [0., 1., 1.], [0., 1., 0.], [0., 0., 0.]],
+    ),
+    (
+        [0, 1, 0],
+        1.00,
+        [[0., 1., 1.], [1., 1., 1.], [1., 1., 0.], [0., 1., 0.]],
+    ),
+    (
+        [0, -1, 0],
+        0.55,
+        [[0., 0., 0.], [1., 0., 0.], [1., 0., 1.], [0., 0., 1.]],
+    ),
+    (
+        [0, 0, 1],
+        0.68,
+        [[0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]],
+    ),
+    (
+        [0, 0, -1],
+        0.68,
+        [[1., 0., 0.], [0., 0., 0.], [0., 1., 0.], [1., 1., 0.]],
+    ),
+];
+
+/// Where a corner of a face lies on its texture (0,0 is the top left).
+/// Side textures stay upright and are never mirrored.
+fn face_uv(dir: [i32; 3], [x, y, z]: [f32; 3]) -> [f32; 2] {
+    match dir {
+        [1, 0, 0] => [1.0 - z, 1.0 - y],
+        [-1, 0, 0] => [z, 1.0 - y],
+        [0, 0, 1] => [x, 1.0 - y],
+        [0, 0, -1] => [1.0 - x, 1.0 - y],
+        [0, 1, 0] => [x, z],
+        _ => [x, 1.0 - z],
+    }
+}
+
+fn to_linear(c: f32) -> f32 {
+    c.powf(2.2)
+}
+
+/// Colour of one corner of a face: the average light of the open cells that
+/// touch it, darkened where blocks box the corner in.
+fn corner_color(
+    world: &World,
+    light: &Light,
+    style: &Style,
+    block: [i32; 3],
+    dir: [i32; 3],
+    corner: [f32; 3],
+) -> [f32; 3] {
+    let front: [i32; 3] = std::array::from_fn(|a| block[a] + dir[a]);
+    // The two directions along the face that lead towards this corner.
+    let mut sides = [[0i32; 3]; 2];
+    let mut found = 0;
+    for a in 0..3 {
+        if dir[a] == 0 {
+            sides[found][a] = if corner[a] > 0.5 { 1 } else { -1 };
+            found += 1;
+        }
+    }
+    let at = |u: i32, v: i32| -> [i32; 3] {
+        std::array::from_fn(|a| front[a] + sides[0][a] * u + sides[1][a] * v)
+    };
+    let blocked = |[x, y, z]: [i32; 3]| y < 0 || world.get(x, y, z).blocks_light();
+    let (first, second, diagonal) = (at(1, 0), at(0, 1), at(1, 1));
+    let (a, b) = (blocked(first), blocked(second));
+    let open = if a && b {
+        0
+    } else {
+        3 - usize::from(a) - usize::from(b) - usize::from(blocked(diagonal))
+    };
+
+    let mut sky = 0.0;
+    let mut lamp = 0.0;
+    let mut count = 0.0;
+    for (cell, usable) in [
+        (front, true),
+        (first, !a),
+        (second, !b),
+        // Light cannot squeeze diagonally between two blocks.
+        (diagonal, !(a && b) && !blocked(diagonal)),
+    ] {
+        if usable {
+            let [x, y, z] = cell;
+            sky += f32::from(light.sky(x, y, z));
+            lamp += f32::from(light.block(x, y, z));
+            count += 1.0;
+        }
+    }
+    let curve = |total: f32| (total / count / f32::from(crate::light::FULL)).powf(1.5);
+    let mut sky = curve(sky);
+    let mut corner_shade = CORNERS[open];
+    if !style.shadows {
+        sky = 1.0;
+        corner_shade = 1.0;
+    }
+    let lamp = curve(lamp);
+    std::array::from_fn(|c| {
+        let tint = if style.night { NIGHT_SKY[c] } else { 1.0 };
+        (sky * tint).max(lamp * LAMP[c]).max(DARKEST) * corner_shade
+    })
+}
+
+impl MeshData {
+    /// Adds a square made of two triangles.
+    fn square(
+        &mut self,
+        corners: [[f32; 3]; 4],
+        normal: [i32; 3],
+        colors: [[f32; 3]; 4],
+        uvs: [[f32; 2]; 4],
+    ) {
+        let start = self.positions.len() as u32;
+        for i in 0..4 {
+            self.positions.push(corners[i]);
+            self.normals.push(normal.map(|v| v as f32));
+            let [r, g, b] = colors[i].map(to_linear);
+            self.colors.push([r, g, b, 1.0]);
+            self.uvs.push(uvs[i]);
+        }
+        // Split along the brighter diagonal so shading looks even.
+        let order = if colors[1][1] + colors[3][1] > colors[0][1] + colors[2][1] {
+            [1, 2, 3, 1, 3, 0]
+        } else {
+            [0, 1, 2, 0, 2, 3]
+        };
+        self.indices.extend(order.map(|i| start + i));
+    }
+}
+
+/// A torch is a thin stick. It uses the middle two sixteenths of its texture.
+fn add_torch(mesh: &mut MeshData, [x, y, z]: [i32; 3]) {
+    const LOW: f32 = 7.0 / 16.0;
+    const HIGH: f32 = 9.0 / 16.0;
+    const TALL: f32 = 10.0 / 16.0;
+    let tile = Block::Torch.tile(0);
+    for (dir, _, corners) in FACES {
+        let points = corners.map(|[cx, cy, cz]| {
+            let narrow = |c: f32| if c > 0.5 { HIGH } else { LOW };
+            [
+                x as f32 + narrow(cx),
+                y as f32 + cy * TALL,
+                z as f32 + narrow(cz),
+            ]
+        });
+        let uvs = corners.map(|c| {
+            let [u, v] = face_uv(dir, c);
+            // Part of the texture shown on this face: top, bottom or side.
+            let (top, bottom) = match dir[1] {
+                1 => (6.0 / 16.0, 8.0 / 16.0),
+                -1 => (14.0 / 16.0, 1.0),
+                _ => (6.0 / 16.0, 1.0),
+            };
+            atlas::tile_uv(tile, LOW + u * (HIGH - LOW), top + v * (bottom - top))
+        });
+        mesh.square(points, dir, [[1.0; 3]; 4], uvs);
+    }
+}
+
+/// Builds the visible faces of one chunk (a 16 x 16 column of blocks).
+/// Faces hidden between two solid blocks are skipped.
+pub fn chunk_mesh(world: &World, light: &Light, cx: i32, cz: i32, style: &Style) -> MeshData {
+    let mut mesh = MeshData::default();
+    for x in cx * CHUNK..(cx + 1) * CHUNK {
+        for z in cz * CHUNK..(cz + 1) * CHUNK {
+            for y in 0..SIZE_Y {
+                let block = world.get(x, y, z);
+                if block == Block::Air {
+                    continue;
+                }
+                if block == Block::Torch {
+                    add_torch(&mut mesh, [x, y, z]);
+                    continue;
+                }
+                for (dir, side_shade, corners) in FACES {
+                    let shade = if style.shadows { side_shade } else { 1.0 };
+                    let n = [x + dir[0], y + dir[1], z + dir[2]];
+                    let next = world.get(n[0], n[1], n[2]);
+                    // Between two equal blocks nothing is drawn, holes or not.
+                    let visible = matches!(next, Block::Air | Block::Torch)
+                        || (next != block && style.see_through[next as usize]);
+                    if n[1] < 0 || !visible {
+                        continue;
+                    }
+                    let colors = corners.map(|c| {
+                        if block.emitted_light() > 0 {
+                            [1.0; 3]
+                        } else {
+                            corner_color(world, light, style, [x, y, z], dir, c).map(|v| v * shade)
+                        }
+                    });
+                    let tile = block.tile(dir[1]);
+                    let points =
+                        corners.map(|c| [x as f32 + c[0], y as f32 + c[1], z as f32 + c[2]]);
+                    let uvs = corners.map(|c| {
+                        let [u, v] = face_uv(dir, c);
+                        atlas::tile_uv(tile, u, v)
+                    });
+                    mesh.square(points, dir, colors, uvs);
+                }
+            }
+        }
+    }
+    mesh
+}
+
+/// The chunks that look different after the block at (x, z) changes, not
+/// counting changes of light (see `Light::changed_chunks`).
+pub fn chunks_to_rebuild(x: i32, z: i32) -> Vec<(i32, i32)> {
+    let range = |middle: i32, size: i32| {
+        (middle - 1).max(0).div_euclid(CHUNK)..=(middle + 1).min(size - 1).div_euclid(CHUNK)
+    };
+    let mut chunks = Vec::new();
+    for cx in range(x, SIZE_X) {
+        for cz in range(z, SIZE_Z) {
+            chunks.push((cx, cz));
+        }
+    }
+    chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAIN: Style = Style {
+        see_through: [false; Block::COUNT],
+        shadows: true,
+        night: false,
+    };
+
+    fn flat() -> World {
+        let mut w = World::empty();
+        for x in 0..SIZE_X {
+            for z in 0..SIZE_Z {
+                w.set(x, 0, z, Block::Stone);
+            }
+        }
+        w
+    }
+
+    fn mesh_of(w: &World, style: &Style) -> MeshData {
+        chunk_mesh(w, &Light::compute(w), 0, 0, style)
+    }
+
+    #[test]
+    fn faces_point_outwards() {
+        for block in [Block::Dirt, Block::Torch] {
+            let mut w = World::empty();
+            w.set(3, 3, 3, block);
+            let m = mesh_of(&w, &PLAIN);
+            assert_eq!(
+                (m.positions.len(), m.uvs.len(), m.indices.len()),
+                (24, 24, 36)
+            );
+            for t in m.indices.chunks(3) {
+                let [a, b, c] = [0, 1, 2].map(|i| m.positions[t[i] as usize]);
+                let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let cross = [
+                    u[1] * v[2] - u[2] * v[1],
+                    u[2] * v[0] - u[0] * v[2],
+                    u[0] * v[1] - u[1] * v[0],
+                ];
+                let n = m.normals[t[0] as usize];
+                assert!(cross[0] * n[0] + cross[1] * n[1] + cross[2] * n[2] > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn textures_are_upright_and_not_mirrored() {
+        for (dir, _, corners) in FACES {
+            // World directions in which the texture's u and v grow.
+            let mut right = [0.0f32; 3];
+            let mut down = [0.0f32; 3];
+            for c in corners {
+                let [u, v] = face_uv(dir, c);
+                for a in 0..3 {
+                    right[a] += c[a] * (u - 0.5);
+                    down[a] += c[a] * (v - 0.5);
+                }
+            }
+            let up = down.map(|d| -d);
+            let facing = [
+                right[1] * up[2] - right[2] * up[1],
+                right[2] * up[0] - right[0] * up[2],
+                right[0] * up[1] - right[1] * up[0],
+            ];
+            for a in 0..3 {
+                assert_eq!(facing[a], dir[a] as f32);
+            }
+            if dir[1] == 0 {
+                assert!(up[1] > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn faces_behind_holes_are_kept() {
+        let mut w = World::empty();
+        w.set(3, 3, 3, Block::Stone);
+        w.set(4, 3, 3, Block::Leaves);
+        w.set(5, 3, 3, Block::Leaves);
+        let faces = |style: &Style| mesh_of(&w, style).indices.len() / 6;
+        assert_eq!(faces(&PLAIN), 14);
+        let mut tiles = [false; atlas::NAMES.len()];
+        tiles[6] = true;
+        let see_through = Block::see_through(&tiles);
+        assert!(see_through[Block::Leaves as usize] && !see_through[Block::Stone as usize]);
+        // Only the stone face behind the leaves comes back.
+        assert_eq!(
+            faces(&Style {
+                see_through,
+                ..PLAIN
+            }),
+            15
+        );
+    }
+
+    #[test]
+    fn open_ground_is_full_bright_and_night_and_torches_change_it() {
+        let mut w = flat();
+        let top = |w: &World, style: &Style, x: f32| {
+            let m = mesh_of(w, style);
+            let i = (0..m.positions.len())
+                .find(|&i| m.normals[i][1] == 1.0 && m.positions[i] == [x, 1.0, 5.0])
+                .unwrap();
+            m.colors[i]
+        };
+        assert_eq!(top(&w, &PLAIN, 5.0), [1.0, 1.0, 1.0, 1.0]);
+        let night = Style {
+            night: true,
+            ..PLAIN
+        };
+        let dark = top(&w, &night, 5.0);
+        assert!(dark[0] < 0.1 && dark[2] > dark[0]);
+        w.set(6, 1, 5, Block::Torch);
+        let lit = top(&w, &night, 5.0);
+        // Torch light is much brighter than the night and warm in colour.
+        assert!(lit[0] > 0.4 && lit[0] > lit[2]);
+    }
+
+    #[test]
+    fn corners_next_to_blocks_are_darker() {
+        let mut w = flat();
+        w.set(6, 1, 5, Block::Stone);
+        let m = mesh_of(&w, &PLAIN);
+        let color = |x: f32| {
+            let i = (0..m.positions.len())
+                .find(|&i| m.normals[i][1] == 1.0 && m.positions[i] == [x, 1.0, 5.0])
+                .unwrap();
+            m.colors[i][0]
+        };
+        assert!(color(6.0) < color(3.0));
+    }
+
+    #[test]
+    fn turning_shadows_off_lights_everything_evenly() {
+        let mut w = flat();
+        // A roof and a wall, which both cause shade.
+        for x in 3..10 {
+            for z in 3..10 {
+                w.set(x, 4, z, Block::Stone);
+            }
+        }
+        w.set(12, 1, 5, Block::Stone);
+        let darkest = |shadows| {
+            mesh_of(&w, &Style { shadows, ..PLAIN })
+                .colors
+                .iter()
+                .map(|color| color[0])
+                .fold(1.0, f32::min)
+        };
+        assert!(darkest(true) < 0.5);
+        assert_eq!(darkest(false), 1.0);
+    }
+
+    #[test]
+    fn every_chunk_changed_by_an_edit_is_rebuilt() {
+        let original = World::generate(99, Default::default());
+        let meshes = |w: &World, light: &Light, style: &Style| {
+            let mut all = Vec::new();
+            for cx in 0..SIZE_X / CHUNK {
+                for cz in 0..SIZE_Z / CHUNK {
+                    all.push(((cx, cz), chunk_mesh(w, light, cx, cz, style)));
+                }
+            }
+            all
+        };
+        let old_light = Light::compute(&original);
+        for shadows in [false, true] {
+            let style = Style { shadows, ..PLAIN };
+            let before = meshes(&original, &old_light, &style);
+            for (x, y, z, placed) in [
+                (0, 47, 0, Block::Stone),
+                (64, 40, 64, Block::Glowstone),
+                (31, 30, 48, Block::Torch),
+                (127, 46, 127, Block::Stone),
+                (16, 10, 15, Block::Glowstone),
+            ] {
+                let mut edited = World::generate(99, Default::default());
+                let block = if edited.get(x, y, z) == Block::Air {
+                    placed
+                } else {
+                    Block::Air
+                };
+                edited.set(x, y, z, block);
+                let new_light = Light::compute(&edited);
+                let mut dirty = chunks_to_rebuild(x, z);
+                dirty.extend(old_light.changed_chunks(&new_light));
+                for ((key, old), (_, new)) in before.iter().zip(meshes(&edited, &new_light, &style))
+                {
+                    if !dirty.contains(key) {
+                        assert!(old.colors == new.colors && old.indices == new.indices);
+                        assert!(old.positions == new.positions);
+                    }
+                }
+            }
+        }
+    }
+}
