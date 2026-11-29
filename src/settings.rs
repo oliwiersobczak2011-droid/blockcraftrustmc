@@ -16,6 +16,8 @@ pub struct Settings {
     pub fov: i32,
     /// Mouse speed in percent.
     pub mouse_speed: i32,
+    /// Loudness of sounds in percent.
+    pub volume: i32,
 }
 
 /// One press of a button in the settings menu.
@@ -29,10 +31,12 @@ pub enum Change {
     InfoPanel,
     Fov(i32),
     MouseSpeed(i32),
+    Volume(i32),
 }
 
 const FOV: (i32, i32) = (50, 110);
 const MOUSE_SPEED: (i32, i32) = (10, 300);
+const VOLUME: (i32, i32) = (0, 100);
 
 impl Default for Settings {
     fn default() -> Self {
@@ -45,6 +49,7 @@ impl Default for Settings {
             info_panel: true,
             fov: 70,
             mouse_speed: 100,
+            volume: 100,
         }
     }
 }
@@ -62,13 +67,16 @@ impl Settings {
             Change::MouseSpeed(step) => {
                 self.mouse_speed = (self.mouse_speed + step).clamp(MOUSE_SPEED.0, MOUSE_SPEED.1);
             }
+            Change::Volume(step) => {
+                self.volume = (self.volume + step).clamp(VOLUME.0, VOLUME.1);
+            }
         }
     }
 
     fn to_text(self) -> String {
         format!(
             "block_shadows={}\nnight={}\ninfinite_blocks={}\nvsync={}\nfullscreen={}\n\
-             info_panel={}\nfov={}\nmouse_speed={}\n",
+             info_panel={}\nfov={}\nmouse_speed={}\nvolume={}\n",
             self.shadows,
             self.night,
             self.infinite_blocks,
@@ -76,7 +84,8 @@ impl Settings {
             self.fullscreen,
             self.info_panel,
             self.fov,
-            self.mouse_speed
+            self.mouse_speed,
+            self.volume
         )
     }
 
@@ -101,6 +110,7 @@ impl Settings {
                 "info_panel" => settings.info_panel = flag(settings.info_panel),
                 "fov" => settings.fov = number(settings.fov, FOV),
                 "mouse_speed" => settings.mouse_speed = number(settings.mouse_speed, MOUSE_SPEED),
+                "volume" => settings.volume = number(settings.volume, VOLUME),
                 _ => {}
             }
         }
@@ -132,6 +142,7 @@ mod tests {
             Change::InfiniteBlocks,
             Change::Fullscreen,
             Change::Fov(20),
+            Change::Volume(-30),
         ] {
             settings.apply(change);
         }

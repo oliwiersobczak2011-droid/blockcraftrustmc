@@ -1,10 +1,11 @@
 [package]
 name = "blockcraft"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 
 [dependencies]
-bevy = "0.18"
+# "wav" lets the sounds be WAV files (OGG works without it).
+bevy = { version = "0.18", features = ["wav"] }
 # Reads the PNG textures.
 image = { version = "0.25", default-features = false, features = ["png"] }
 

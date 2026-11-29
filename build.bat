@@ -20,6 +20,13 @@ if errorlevel 8 (
     pause
     exit /b 1
 )
+rem The same for sounds. An .ogg of your own is used instead of the .wav.
+robocopy data\sounds dist\data\sounds /e /xc /xn /xo >nul
+if errorlevel 8 (
+    echo Could not copy the sounds.
+    pause
+    exit /b 1
+)
 copy /y Launcher.bat dist\ >nul
 copy /y launcher.ps1 dist\ >nul
 rem This exe was built here, so forget which downloaded build was installed.

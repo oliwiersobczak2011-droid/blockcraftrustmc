@@ -1,6 +1,9 @@
 //! Health, air and the rules of survival mode. No Bevy here.
 
-use crate::world::{Block, EYE_HEIGHT, Mode, Player, World};
+use crate::{
+    inventory::Item,
+    world::{Block, EYE_HEIGHT, Mode, Player, World},
+};
 
 /// Two points make one heart.
 pub const MAX_HEALTH: u8 = 20;
@@ -87,18 +90,19 @@ pub fn break_seconds(block: Block) -> f32 {
         Block::Glowstone => 0.5,
         Block::Sand | Block::Dirt => 0.7,
         Block::Grass => 0.8,
-        Block::Wood => 2.0,
-        Block::Stone => 3.0,
+        Block::Wood | Block::Planks | Block::Sandstone => 2.0,
+        Block::Stone | Block::StoneBricks | Block::CoalOre => 3.0,
         _ => 0.5,
     }
 }
 
-/// The block you get for breaking one.
-pub fn dropped(block: Block, mode: Mode) -> Block {
-    if block == Block::Grass && mode == Mode::Survival {
-        Block::Dirt
-    } else {
-        block
+/// The item that falls out of a broken block. In survival some blocks give
+/// something else.
+pub fn dropped(block: Block, mode: Mode) -> Item {
+    match (block, mode) {
+        (Block::Grass, Mode::Survival) => Item::Block(Block::Dirt),
+        (Block::CoalOre, Mode::Survival) => Item::Coal,
+        _ => Item::Block(block),
     }
 }
 

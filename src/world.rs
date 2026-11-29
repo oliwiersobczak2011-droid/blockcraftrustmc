@@ -6,7 +6,7 @@ pub const SIZE_Y: i32 = 48;
 pub const SIZE_Z: i32 = 128;
 pub const CHUNK: i32 = 16;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Block {
     Air,
     Grass,
@@ -27,6 +27,10 @@ pub enum Block {
     Water5,
     Water6,
     Water7,
+    Planks,
+    Sandstone,
+    StoneBricks,
+    CoalOre,
 }
 
 /// Height of a water source's surface inside its block.
@@ -39,7 +43,7 @@ pub fn water_height(level: u8) -> f32 {
 
 impl Block {
     /// All blocks, in the order of their numbers in save files.
-    const ALL: [Block; 17] = [
+    const ALL: [Block; 21] = [
         Block::Air,
         Block::Grass,
         Block::Dirt,
@@ -57,6 +61,10 @@ impl Block {
         Block::Water5,
         Block::Water6,
         Block::Water7,
+        Block::Planks,
+        Block::Sandstone,
+        Block::StoneBricks,
+        Block::CoalOre,
     ];
 
     pub fn from_id(id: u8) -> Option<Block> {
@@ -67,7 +75,9 @@ impl Block {
 
     /// 0 for a water source, 1 to 7 for flowing water.
     pub fn water_level(self) -> Option<u8> {
-        (self as u8).checked_sub(Block::Water as u8)
+        (self as u8)
+            .checked_sub(Block::Water as u8)
+            .filter(|&level| level <= 7)
     }
 
     pub fn is_water(self) -> bool {
@@ -94,6 +104,10 @@ impl Block {
             (Block::Torch, _) => 8,
             (Block::Glowstone, _) => 9,
             (Block::Air, _) => 0,
+            (Block::Planks, _) => 15,
+            (Block::Sandstone, _) => 16,
+            (Block::StoneBricks, _) => 17,
+            (Block::CoalOre, _) => 18,
             // The water blocks.
             _ => 10,
         }
@@ -135,6 +149,10 @@ impl Block {
             Block::Sand => "Sand",
             Block::Torch => "Torch",
             Block::Glowstone => "Glowstone",
+            Block::Planks => "Planks",
+            Block::Sandstone => "Sandstone",
+            Block::StoneBricks => "Stone bricks",
+            Block::CoalOre => "Coal ore",
             _ => "Water",
         }
     }
@@ -339,7 +357,12 @@ impl World {
                         _ if height < water_top => Block::Dirt,
                         _ => Block::Grass,
                     };
-                    world.set(x, y, z, block);
+                    // Small clumps of coal in the stone.
+                    let coal = block == Block::Stone
+                        && y > 0
+                        && hash(x / 2, y / 2, z / 2, seed ^ 3) < 0.07
+                        && hash(x, y, z, seed ^ 4) < 0.55;
+                    world.set(x, y, z, if coal { Block::CoalOre } else { block });
                 }
                 for y in height + 1..=water_top {
                     world.set(x, y, z, Block::Water);
@@ -802,6 +825,24 @@ mod tests {
                 swimmer.pos
             );
         }
+    }
+
+    #[test]
+    fn new_worlds_have_coal_in_the_stone() {
+        for terrain in [Terrain::Normal, Terrain::Mountains, Terrain::Flat] {
+            let options = WorldOptions {
+                terrain,
+                ..WorldOptions::default()
+            };
+            let w = World::generate(21, options);
+            let coal = count(&w, |b| b == Block::CoalOre);
+            let stone = count(&w, |b| b == Block::Stone);
+            assert!(
+                coal > 200 && coal < stone / 10,
+                "{terrain:?}: {coal} {stone}"
+            );
+        }
+        assert!(!Block::Planks.is_water() && Block::CoalOre.solid());
     }
 
     #[test]

@@ -52,6 +52,7 @@ jobs:
           New-Item -ItemType Directory -Force package/data | Out-Null
           Copy-Item target/release/blockcraft.exe package/
           Copy-Item data/textures package/data/textures -Recurse
+          Copy-Item data/sounds package/data/sounds -Recurse
           Copy-Item Launcher.bat, launcher.ps1 package/
           Set-Content package/launcher.cfg $env:GITHUB_REPOSITORY -Encoding ascii
           Set-Content package/version.txt $tag -Encoding ascii

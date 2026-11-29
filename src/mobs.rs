@@ -141,6 +141,8 @@ pub struct Mob {
     walking: bool,
     flee: f32,
     on_ground: bool,
+    /// Time until it next makes its noise.
+    call: f32,
 }
 
 impl Mob {
@@ -270,16 +272,24 @@ impl Herd {
             walking: false,
             flee: 0.0,
             on_ground: false,
+            call: 3.0 + timer * 5.0,
         });
         let last = self.mobs.len() - 1;
         &mut self.mobs[last]
     }
 
-    pub fn update(&mut self, world: &World, player: [f32; 3], dt: f32) {
+    /// Moves every animal. Returns who made a noise, and where.
+    pub fn update(&mut self, world: &World, player: [f32; 3], dt: f32) -> Vec<(Species, [f32; 3])> {
+        let mut calls = Vec::new();
         for index in 0..self.mobs.len() {
             let (turn, chance, wait) = (self.random(), self.random(), self.random());
             let mob = &mut self.mobs[index];
             update_mob(mob, world, [turn, chance, wait], dt);
+            mob.call -= dt;
+            if mob.call <= 0.0 {
+                mob.call = 8.0 + wait * 20.0;
+                calls.push((mob.species, mob.pos));
+            }
         }
         self.respawn -= dt;
         if self.respawn <= 0.0 {
@@ -288,6 +298,7 @@ impl Herd {
                 self.arrive(world, player, species);
             }
         }
+        calls
     }
 
     /// Adds one animal far from the player if there are few of its kind.

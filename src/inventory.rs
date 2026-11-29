@@ -1,11 +1,17 @@
 //! The hotbar and inventory rules, and where the slots are on screen.
 //! No Bevy here.
 
-use crate::world::Block;
+use crate::{crafting, world::Block};
 
 pub const HOTBAR: usize = 9;
-/// Slots 0..9 are the hotbar, the rest is the main inventory.
+/// Slots 0..9 are the hotbar, the rest up to here is the main inventory.
 pub const SLOTS: usize = 36;
+/// The 2 x 2 crafting grid comes after the inventory, row by row.
+pub const CRAFT_WIDTH: usize = 2;
+/// All slots that hold items.
+pub const ALL_SLOTS: usize = SLOTS + CRAFT_WIDTH * CRAFT_WIDTH;
+/// The number used for the crafting result, which holds nothing itself.
+pub const RESULT: usize = ALL_SLOTS;
 pub const STACK: u8 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -16,6 +22,9 @@ pub enum Food {
 
 /// Item numbers from here up are food, below are blocks.
 const FIRST_FOOD: u8 = 128;
+/// Item numbers of crafting materials.
+const STICK: u8 = 160;
+const COAL: u8 = 161;
 
 impl Food {
     pub const ALL: [Food; 2] = [Food::Porkchop, Food::Beef];
@@ -31,6 +40,8 @@ impl Food {
 pub enum Item {
     Block(Block),
     Food(Food),
+    Stick,
+    Coal,
 }
 
 impl From<Block> for Item {
@@ -51,11 +62,18 @@ impl Item {
         match self {
             Item::Block(block) => block as u8,
             Item::Food(food) => FIRST_FOOD + food as u8,
+            Item::Stick => STICK,
+            Item::Coal => COAL,
         }
     }
 
     /// Air and flowing water are not items.
     pub fn from_id(id: u8) -> Option<Item> {
+        match id {
+            STICK => return Some(Item::Stick),
+            COAL => return Some(Item::Coal),
+            _ => {}
+        }
         if id >= FIRST_FOOD {
             let food = Food::ALL.get(usize::from(id - FIRST_FOOD))?;
             return Some(Item::Food(*food));
@@ -70,6 +88,8 @@ impl Item {
             Item::Block(block) => block.name(),
             Item::Food(Food::Porkchop) => "Raw porkchop",
             Item::Food(Food::Beef) => "Raw beef",
+            Item::Stick => "Stick",
+            Item::Coal => "Coal",
         }
     }
 
@@ -78,6 +98,8 @@ impl Item {
         match self {
             Item::Block(block) => block as usize,
             Item::Food(food) => Block::COUNT + food as usize,
+            Item::Stick => Block::COUNT + Food::ALL.len(),
+            Item::Coal => Block::COUNT + Food::ALL.len() + 1,
         }
     }
 }
@@ -88,9 +110,9 @@ pub struct Stack {
     pub count: u8,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Inventory {
-    pub slots: [Option<Stack>; SLOTS],
+    pub slots: [Option<Stack>; ALL_SLOTS],
     /// The stack carried by the mouse in the inventory screen.
     pub held: Option<Stack>,
     /// Selected hotbar slot, 0..9.
@@ -100,7 +122,7 @@ pub struct Inventory {
 impl Inventory {
     pub fn empty() -> Self {
         Inventory {
-            slots: [None; SLOTS],
+            slots: [None; ALL_SLOTS],
             held: None,
             selected: 0,
         }
@@ -125,6 +147,18 @@ impl Inventory {
                 item: block.into(),
                 count: STACK,
             });
+        }
+        // The rest sits in the lowest row of the main inventory.
+        let more = [
+            Item::Block(Block::Planks),
+            Item::Block(Block::Sandstone),
+            Item::Block(Block::StoneBricks),
+            Item::Block(Block::CoalOre),
+            Item::Coal,
+            Item::Stick,
+        ];
+        for (slot, item) in (SLOTS - HOTBAR..).zip(more) {
+            inventory.slots[slot] = Some(Stack { item, count: STACK });
         }
         inventory
     }
@@ -181,11 +215,100 @@ impl Inventory {
         Some(stack)
     }
 
+    /// Collects items into the inventory. Returns what did not fit.
+    pub fn add_stack(&mut self, stack: Stack) -> Option<Stack> {
+        self.insert(stack, 0..SLOTS)
+    }
+
     /// Collects one item. If everything is full it is lost.
+    #[cfg(test)]
     pub fn add(&mut self, item: impl Into<Item>) {
         let item = item.into();
         if item != Item::Block(Block::Air) {
-            self.insert(Stack { item, count: 1 }, 0..SLOTS);
+            self.add_stack(Stack { item, count: 1 });
+        }
+    }
+
+    /// How many more of an item the inventory can take.
+    fn room(&self, item: Item) -> usize {
+        self.slots[..SLOTS]
+            .iter()
+            .map(|slot| match slot {
+                None => usize::from(STACK),
+                Some(there) if there.item == item => usize::from(STACK - there.count),
+                Some(_) => 0,
+            })
+            .sum()
+    }
+
+    /// Takes one item, or all of them, out of a stack.
+    fn split(stack: &mut Option<Stack>, all: bool) -> Option<Stack> {
+        let there = (*stack)?;
+        let count = if all { there.count } else { 1 };
+        *stack = (there.count > count).then_some(Stack {
+            count: there.count - count,
+            ..there
+        });
+        Some(Stack { count, ..there })
+    }
+
+    /// Removes items from a slot, for dropping them.
+    pub fn take_from(&mut self, slot: usize, all: bool) -> Option<Stack> {
+        Self::split(self.slots.get_mut(slot)?, all)
+    }
+
+    /// Removes items carried by the mouse, for dropping them.
+    pub fn take_held(&mut self, all: bool) -> Option<Stack> {
+        Self::split(&mut self.held, all)
+    }
+
+    /// What the crafting grid makes right now.
+    pub fn result(&self) -> Option<Stack> {
+        let grid: Vec<Option<Item>> = self.slots[SLOTS..]
+            .iter()
+            .map(|slot| slot.map(|stack| stack.item))
+            .collect();
+        crafting::craft(&grid, CRAFT_WIDTH)
+    }
+
+    /// Crafts once: uses one item from each filled grid slot.
+    pub fn take_result(&mut self) -> Option<Stack> {
+        let made = self.result()?;
+        for slot in SLOTS..ALL_SLOTS {
+            self.take_from(slot, false);
+        }
+        Some(made)
+    }
+
+    /// A click on the result: it goes to the mouse, if it fits there.
+    pub fn click_result(&mut self) {
+        let Some(made) = self.result() else {
+            return;
+        };
+        let held = match self.held {
+            None => made,
+            Some(held) if held.item == made.item && held.count <= STACK - made.count => Stack {
+                count: held.count + made.count,
+                ..held
+            },
+            Some(_) => return,
+        };
+        self.take_result();
+        self.held = Some(held);
+    }
+
+    /// Shift + click on the result: crafts as often as possible, straight into
+    /// the inventory.
+    pub fn shift_result(&mut self) {
+        let Some(first) = self.result() else {
+            return;
+        };
+        while let Some(made) = self.result() {
+            if made.item != first.item || self.room(made.item) < usize::from(made.count) {
+                break;
+            }
+            self.take_result();
+            self.add_stack(made);
         }
     }
 
@@ -199,7 +322,7 @@ impl Inventory {
             .flatten()
             .any(|stack| stack.item == item);
         if !owned {
-            if let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none()) {
+            if let Some(slot) = self.slots[..SLOTS].iter_mut().find(|slot| slot.is_none()) {
                 *slot = Some(Stack { item, count: STACK });
             }
         }
@@ -261,24 +384,34 @@ impl Inventory {
         }
     }
 
-    /// Shift + click: move a stack between the hotbar and the main inventory.
+    /// Shift + click: move a stack between the hotbar and the main inventory,
+    /// or out of the crafting grid.
     pub fn shift_click(&mut self, slot: usize) {
-        if let Some(stack) = self.slots[slot].take() {
-            let target = if slot < HOTBAR {
-                HOTBAR..SLOTS
-            } else {
-                0..HOTBAR
-            };
-            self.slots[slot] = self.insert(stack, target);
-        }
+        let Some(stack) = self.slots[slot].take() else {
+            return;
+        };
+        self.slots[slot] = if slot < HOTBAR {
+            self.insert(stack, HOTBAR..SLOTS)
+        } else if slot < SLOTS {
+            self.insert(stack, 0..HOTBAR)
+        } else {
+            let rest = self.insert(stack, HOTBAR..SLOTS);
+            rest.and_then(|rest| self.insert(rest, 0..HOTBAR))
+        };
     }
 
-    /// Puts the carried stack away when the inventory closes. Anything that
-    /// does not fit stays on the mouse for next time.
-    pub fn stow(&mut self) {
-        if let Some(held) = self.held.take() {
-            self.held = self.insert(held, 0..SLOTS);
-        }
+    /// Closing the inventory: puts away the crafting grid and the carried
+    /// stack. Returns what did not fit.
+    pub fn close(&mut self) -> Vec<Stack> {
+        let mut loose: Vec<Stack> = self.slots[SLOTS..]
+            .iter_mut()
+            .filter_map(Option::take)
+            .collect();
+        loose.extend(self.held.take());
+        loose
+            .into_iter()
+            .filter_map(|stack| self.add_stack(stack))
+            .collect()
     }
 
     /// Two bytes (item number and count) for each slot and the carried stack,
@@ -294,9 +427,17 @@ impl Inventory {
     }
 
     /// Number of bytes made by `write`.
-    pub const BYTES: usize = 1 + (SLOTS + 1) * 2;
+    pub const BYTES: usize = 1 + (ALL_SLOTS + 1) * 2;
+    /// The size before there was a crafting grid.
+    pub const OLD_BYTES: usize = 1 + (SLOTS + 1) * 2;
 
-    pub fn read(data: &[u8; Self::BYTES]) -> Option<Self> {
+    /// Reads either size.
+    pub fn read(data: &[u8]) -> Option<Self> {
+        let stored = match data.len() {
+            Self::BYTES => ALL_SLOTS,
+            Self::OLD_BYTES => SLOTS,
+            _ => return None,
+        };
         let mut inventory = Inventory::empty();
         inventory.selected = usize::from(data[0]);
         if inventory.selected >= HOTBAR {
@@ -313,7 +454,7 @@ impl Inventory {
                     count,
                 }),
             };
-            if i < SLOTS {
+            if i < stored {
                 inventory.slots[i] = stack;
             } else {
                 inventory.held = stack;
@@ -328,27 +469,46 @@ pub const SLOT: f32 = 52.0;
 const MARGIN: f32 = 16.0;
 const TITLE: f32 = 34.0;
 const GAP: f32 = 12.0;
+/// Top of the main inventory rows, below the crafting grid.
+const ROWS_TOP: f32 = TITLE + SLOT * CRAFT_WIDTH as f32 + GAP;
 pub const PANEL_WIDTH: f32 = MARGIN * 2.0 + SLOT * HOTBAR as f32;
-pub const PANEL_HEIGHT: f32 = TITLE + SLOT * 4.0 + GAP + MARGIN;
+pub const PANEL_HEIGHT: f32 = ROWS_TOP + SLOT * 4.0 + GAP + MARGIN;
+/// Where the arrow between the grid and the result is.
+pub const ARROW: [f32; 2] = [MARGIN + SLOT * 6.0 + 6.0, TITLE + SLOT - 15.0];
 
-/// Top left corner of a slot inside the inventory panel. The three main rows
-/// are on top and the hotbar is at the bottom.
+/// Top left corner of a slot inside the inventory panel. The crafting grid is
+/// at the top, then three main rows, and the hotbar at the bottom.
 pub fn slot_position(slot: usize) -> [f32; 2] {
+    if slot == RESULT {
+        return [MARGIN + SLOT * 7.0, TITLE + SLOT * 0.5];
+    }
+    if slot >= SLOTS {
+        let cell = slot - SLOTS;
+        return [
+            MARGIN + SLOT * (4 + cell % CRAFT_WIDTH) as f32,
+            TITLE + SLOT * (cell / CRAFT_WIDTH) as f32,
+        ];
+    }
     let x = MARGIN + (slot % HOTBAR) as f32 * SLOT;
     let y = if slot < HOTBAR {
-        TITLE + SLOT * 3.0 + GAP
+        ROWS_TOP + SLOT * 3.0 + GAP
     } else {
-        TITLE + (slot / HOTBAR - 1) as f32 * SLOT
+        ROWS_TOP + (slot / HOTBAR - 1) as f32 * SLOT
     };
     [x, y]
 }
 
 /// The slot under a point given relative to the panel's top left corner.
 pub fn slot_at([x, y]: [f32; 2]) -> Option<usize> {
-    (0..SLOTS).find(|&slot| {
+    (0..=RESULT).find(|&slot| {
         let [left, top] = slot_position(slot);
         (left..left + SLOT).contains(&x) && (top..top + SLOT).contains(&y)
     })
+}
+
+/// Is a point, relative to the panel's top left corner, on the panel?
+pub fn on_panel([x, y]: [f32; 2]) -> bool {
+    (0.0..PANEL_WIDTH).contains(&x) && (0.0..PANEL_HEIGHT).contains(&y)
 }
 
 #[cfg(test)]
@@ -405,7 +565,7 @@ mod tests {
             (inv.held, inv.slots[1]),
             (stack(Block::Sand, 3), stack(Block::Stone, 8))
         );
-        inv.stow();
+        assert!(inv.close().is_empty());
         assert_eq!(inv.held, None);
         assert_eq!(total(&inv), 12);
     }
@@ -417,12 +577,14 @@ mod tests {
         let mut random = 12345u32;
         for _ in 0..20_000 {
             random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            let slot = (random >> 16) as usize % 14;
+            // Inventory slots and the crafting grid.
+            let slot = (random >> 16) as usize % 18;
+            let slot = if slot < 14 { slot } else { SLOTS + slot - 14 };
             match (random >> 8) % 4 {
                 0 => inv.left_click(slot),
                 1 => inv.right_click(slot),
                 2 => inv.shift_click(slot),
-                _ => inv.stow(),
+                _ => assert!(inv.close().is_empty()),
             }
             assert_eq!(total(&inv), before);
             assert!(
@@ -455,7 +617,7 @@ mod tests {
         inv.right_click(0);
         let mut bytes = Vec::new();
         inv.write(&mut bytes);
-        let mut data: [u8; Inventory::BYTES] = bytes.try_into().unwrap();
+        let mut data = bytes;
         assert!(Inventory::read(&data).unwrap() == inv);
         data[2] = 200; // more than a full stack
         assert!(Inventory::read(&data).is_none());
@@ -477,7 +639,7 @@ mod tests {
         assert_eq!(inv.selected_block(), None);
         let mut bytes = Vec::new();
         inv.write(&mut bytes);
-        assert!(Inventory::read(&bytes.try_into().unwrap()).unwrap() == inv);
+        assert!(Inventory::read(&bytes).unwrap() == inv);
         for id in 0..=255 {
             if let Some(item) = Item::from_id(id) {
                 assert_eq!(item.id(), id);
@@ -487,8 +649,57 @@ mod tests {
     }
 
     #[test]
-    fn every_slot_can_be_found_on_screen() {
+    fn crafting_uses_ingredients_and_never_overfills() {
+        let mut inv = Inventory::empty();
+        inv.slots[SLOTS] = stack(Block::Wood, 3);
+        assert_eq!(inv.result(), stack(Block::Planks, 4));
+        inv.click_result();
+        inv.click_result();
+        assert_eq!(inv.held, stack(Block::Planks, 8));
+        assert_eq!(inv.slots[SLOTS], stack(Block::Wood, 1));
+        // The mouse carries something else: nothing happens.
+        inv.held = stack(Block::Sand, 1);
+        inv.click_result();
+        assert_eq!(inv.slots[SLOTS], stack(Block::Wood, 1));
+        inv.held = stack(Block::Planks, 62);
+        inv.click_result();
+        assert_eq!(inv.slots[SLOTS], stack(Block::Wood, 1));
+        inv.held = None;
+        inv.slots[SLOTS] = stack(Block::Wood, 20);
+        inv.shift_result();
+        assert_eq!(inv.slots[0], stack(Block::Planks, 64));
+        assert_eq!(inv.slots[1], stack(Block::Planks, 16));
+        assert_eq!((inv.slots[SLOTS], inv.result()), (None, None));
+        // With a full inventory nothing is crafted or lost.
         for slot in 0..SLOTS {
+            inv.slots[slot] = stack(Block::Stone, 64);
+        }
+        inv.slots[SLOTS] = stack(Block::Wood, 5);
+        inv.shift_result();
+        assert_eq!(inv.slots[SLOTS], stack(Block::Wood, 5));
+        assert_eq!(inv.close(), vec![stack(Block::Wood, 5).unwrap()]);
+        assert_eq!(inv.slots[SLOTS], None);
+    }
+
+    #[test]
+    fn items_can_be_taken_out_to_drop_and_old_data_still_reads() {
+        let mut inv = Inventory::starter();
+        assert_eq!(inv.take_from(0, false), stack(Block::Grass, 1));
+        assert_eq!(inv.take_from(0, true), stack(Block::Grass, 63));
+        assert_eq!(inv.take_from(0, true), None);
+        assert_eq!(inv.take_from(RESULT, true), None);
+        let mut bytes = Vec::new();
+        inv.write(&mut bytes);
+        // The old layout lacks the four crafting slots.
+        let grid = 1 + SLOTS * 2..1 + ALL_SLOTS * 2;
+        bytes.drain(grid);
+        assert_eq!(bytes.len(), Inventory::OLD_BYTES);
+        assert!(Inventory::read(&bytes).unwrap() == inv);
+    }
+
+    #[test]
+    fn every_slot_can_be_found_on_screen() {
+        for slot in 0..=RESULT {
             let [x, y] = slot_position(slot);
             assert_eq!(slot_at([x + 1.0, y + 1.0]), Some(slot));
             assert_eq!(slot_at([x + SLOT - 1.0, y + SLOT - 1.0]), Some(slot));

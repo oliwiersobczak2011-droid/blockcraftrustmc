@@ -20,7 +20,7 @@ without building" below.
 ## Make the .exe (Windows)
 
 Double-click `build.bat`. The finished game is `dist\blockcraft.exe`.
-It needs the `data` folder beside it (see Textures).
+It needs the `data` folder beside it (see Textures and Sounds).
 
 ## Launcher and updates without building
 
@@ -54,13 +54,15 @@ You do not need `build.bat`, Rust or the Visual Studio tools for this.
 
 - The launcher uses the `dist` folder when it is in the project folder, and its
   own folder anywhere else.
-- Updates replace `blockcraft.exe` and add missing textures. Saves, settings and
-  your textures stay.
+- Updates replace `blockcraft.exe` and add missing textures and sounds. Saves,
+  settings and your own files stay. After extracting new project files, close the
+  launcher and start `Launcher.bat` from the project folder, so the new launcher
+  is the one that runs.
 - The previous exe is kept as `blockcraft.old.exe`. If a new build does not
   work, delete `blockcraft.exe` and rename the old one.
 - To share the game, send people `blockcraft-windows.zip` from the **Releases**
-  page. It contains a launcher that is already set up. It has the textures from
-  `data\textures` in the project folder, so copy yours there to include them.
+  page. It contains a launcher that is already set up. It has the textures and
+  sounds from `data` in the project folder, so copy yours there to include them.
 - A red cross on the **Actions** page means the build failed. Open it and copy
   the first error.
 - GitHub says standard build machines are free for public repositories:
@@ -79,7 +81,8 @@ dist\
       wood_top.png     wood_side.png    leaves.png   sand.png
       torch.png        glowstone.png    water.png
       pig.png          pig_face.png     cow.png          cow_face.png
-      porkchop.png     beef.png
+      planks.png       sandstone.png    stone_bricks.png coal_ore.png
+      porkchop.png     beef.png         stick.png        coal.png
       heart.png        heart_empty.png  bubble.png
 ```
 
@@ -104,6 +107,28 @@ dist\
 
 `build.bat` copies only missing textures, so it never replaces your edits.
 (`data\textures` in the project folder holds the starter versions.)
+
+## Sounds
+
+The sounds are in `dist\data\sounds`. Replace them with your own.
+
+| File | Played when |
+|---|---|
+| `stone`, `dirt`, `grass`, `wood`, `sand`, `glass` | Breaking, placing or walking on such a block |
+| `splash` | Jumping into water, or placing water |
+| `hurt` | You get hurt |
+| `eat` | Eating |
+| `pickup` | Picking up an item |
+| `pig`, `cow` | Now and then, from a nearby animal |
+| `pig_hurt`, `cow_hurt` | Hitting an animal |
+| `click` | Pressing a menu button |
+
+- Each can be a `.wav` or an `.ogg` file. If both exist, the `.ogg` is used, so
+  `pig.ogg` replaces the starter `pig.wav`.
+- MP3 files do not work. Renaming one does not convert it.
+- Keep them short. Sounds further away are quieter.
+- Open the world again to hear changes.
+- A missing or broken file is silent, and the info panel says why.
 
 ## Menus and worlds
 
@@ -135,6 +160,7 @@ dist\
   blockcraft.exe
   data\
     textures\        your PNG files
+    sounds\          your sound files
     saves\           one .bcw file per world
     settings.txt
 ```
@@ -150,7 +176,7 @@ dist\
 
 | | Survival | Creative |
 |---|---|---|
-| Start | Empty inventory | 64 of each block, including water |
+| Start | Empty inventory | 64 of each block and item |
 | Breaking | Hold the left button | One click |
 | Health | 10 hearts | Cannot be hurt |
 | Infinite blocks setting | Ignored | Works |
@@ -162,16 +188,16 @@ In survival:
 - You can stay under water for 15 seconds. Then you lose a heart every second.
 - Health does not come back by itself. Hold the right button with meat in your
   hand to eat it: one piece restores 2 hearts.
-- Breaking times: leaves are quick, wood takes 2 seconds, stone 3. There are no
-  tools or crafting yet. Grass gives dirt.
+- Breaking times: leaves are quick, wood and planks take 2 seconds, stone 3.
+  There are no tools yet. Grass gives dirt, and coal ore gives coal.
 - When you die you can respawn at the start point. You keep your items.
 
 ## Animals
 
 - Pigs and cows wander on land. Click them to hit; 5 hits kill one, and it runs
   away when hit.
-- A pig gives 1 to 3 raw porkchops, a cow 1 to 3 raw beef. The meat goes
-  straight into your inventory.
+- A pig drops 1 to 3 raw porkchops, a cow 1 to 3 raw beef. Walk to the meat to
+  pick it up.
 - When few are left, new ones appear far from you.
 
 ## Water
@@ -184,7 +210,11 @@ In survival:
 
 ## Items and light
 
-- Breaking a block collects it. Placing one uses it up. A stack holds 64.
+- A broken block drops as an item. Walk close to pick it up. Placing a block
+  uses it up. A stack holds 64.
+- **Q** drops one item from your hand, **Ctrl + Q** the whole stack.
+- Items on the ground float in water, are saved with the world and disappear
+  after 5 minutes. With a full inventory they stay on the ground.
 - Torches and glowstone give light. A torch needs a block under it.
 - With Shadows on, sunlight gets weaker under roofs, trees and in tunnels.
 
@@ -196,11 +226,42 @@ In the inventory (E):
 | Right click | Pick up half, or put down one |
 | Shift + click | Move between the hotbar and the main inventory |
 | 1 - 9 over a slot | Swap with that hotbar slot |
+| Q over a slot | Drop one item (Ctrl + Q: the stack) |
+| Click beside the window | Drop the carried stack (right click: one) |
 
-Worlds from older versions open as creative worlds with animals added, and get
-water in a free slot. Their land does not change, so make a new world to see
-seas and lakes. The first save keeps a copy of the old file (`.old` or
-`.v2.old`). Versions before 0.8.0 cannot open a world saved by this one.
+The world keeps running while the inventory is open.
+
+Older worlds still load. Their land does not change, so make a new world to get
+coal. Worlds from before 0.8.0 open as creative worlds with animals added, and
+get water in a free slot. The first save keeps a copy of the old file (`.old`,
+`.v2.old` or `.v3.old`). Older versions of the game cannot open a world saved by
+this one.
+
+## Crafting
+
+Open the inventory (E) and put items into the 2 x 2 grid. The result appears
+right of the arrow. Click it to take it, or Shift + click to craft as many as
+fit. Closing the inventory puts the grid back; what does not fit is dropped.
+
+| You need | Shape | You get |
+|---|---|---|
+| 1 wood log | any slot | 4 planks |
+| 2 planks | one above the other | 4 sticks |
+| 1 coal, 1 stick | coal above the stick | 4 torches |
+| 4 sand | fill the grid | 1 sandstone |
+| 4 stone | fill the grid | 4 stone bricks |
+
+Coal ore is in the stone underground, **only in worlds created with version 0.9.0
+or newer**. There is no crafting table yet. New recipes go in `src/crafting.rs`.
+
+## Chat and commands
+
+- **T** opens the chat, **/** opens it ready for a command.
+- **Enter** sends, **Esc** closes, **Up** and **Down** bring back earlier lines.
+- The only command so far is `/help`. The chat accepts English letters, numbers
+  and symbols. Messages are not saved.
+- To add a command, write a function in `src/commands.rs` and list it in
+  `COMMANDS`.
 
 ## Settings
 
@@ -216,6 +277,7 @@ Open them from the main menu or the pause menu.
 | Info panel | The text in the top left corner |
 | Field of view | 50 to 110 degrees |
 | Mouse speed | 10% to 300% |
+| Sound volume | 0% to 100% |
 
 ## Controls
 
@@ -229,6 +291,8 @@ Open them from the main menu or the pause menu.
 | Right button | Place a block, or hold to eat |
 | 1 - 9, mouse wheel | Choose a hotbar slot |
 | E | Open or close the inventory |
+| Q (Ctrl + Q) | Drop one item (the stack) |
+| T, / | Chat, command |
 | R | Return to the start point (creative) |
 
 The panel in the top left shows FPS, position, block, chunk, facing direction
@@ -238,7 +302,12 @@ and the selected block. Vsync is off, so FPS is not capped by the game
 ## Files
 
 - `src/world.rs`: blocks, terrain, trees, physics, aiming (no Bevy)
-- `src/game.rs`: breaking, placing, attacking, eating (no Bevy)
+- `src/game.rs`: breaking, placing, attacking, eating, throwing (no Bevy)
+- `src/crafting.rs`, `src/drops.rs`: recipes and items on the ground (no Bevy)
+- `src/chat.rs`, `src/commands.rs`: chat messages and commands (no Bevy)
+- `src/sounds.rs`: the list of sounds (no Bevy)
+- `src/audio.rs`, `src/items.rs`, `src/chat_ui.rs`: play sounds, draw dropped
+  items and the chat
 - `src/water.rs`, `src/survival.rs`, `src/mobs.rs`: flowing water, health, pigs
   and cows (no Bevy)
 - `src/creatures.rs`: draws the animals

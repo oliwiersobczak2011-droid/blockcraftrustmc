@@ -342,24 +342,44 @@ pub fn water_mesh(world: &World, light: &Light, cx: i32, cz: i32, style: &Style)
     mesh
 }
 
-/// One box of an animal, measured from the part's pivot. `skin` and `face`
-/// are tile numbers.
-pub fn part_mesh(part: &Part, skin: usize, face: usize) -> MeshData {
+/// A box with shaded sides. `tile` picks the texture for each direction.
+fn cuboid(center: [f32; 3], size: [f32; 3], tile: impl Fn([i32; 3]) -> usize) -> MeshData {
     let mut mesh = MeshData::default();
     for (dir, shade, corners) in FACES {
-        let points =
-            corners.map(|c| std::array::from_fn(|a| part.center[a] + (c[a] - 0.5) * part.size[a]));
-        let tile = if part.face && dir == [0, 0, -1] {
-            face
-        } else {
-            skin
-        };
+        let points = corners.map(|c| std::array::from_fn(|a| center[a] + (c[a] - 0.5) * size[a]));
         let uvs = corners.map(|c| {
             let [u, v] = face_uv(dir, c);
-            atlas::tile_uv(tile, u, v)
+            atlas::tile_uv(tile(dir), u, v)
         });
         mesh.square(points, dir, [[shade; 3]; 4], uvs);
     }
+    mesh
+}
+
+/// One box of an animal, measured from the part's pivot. `skin` and `face`
+/// are tile numbers.
+pub fn part_mesh(part: &Part, skin: usize, face: usize) -> MeshData {
+    cuboid(part.center, part.size, |dir| {
+        if part.face && dir == [0, 0, -1] {
+            face
+        } else {
+            skin
+        }
+    })
+}
+
+/// A small copy of a block, for one lying on the ground.
+pub fn block_mesh(block: Block, size: f32) -> MeshData {
+    cuboid([0.0; 3], [size; 3], |dir| block.tile(dir[1]))
+}
+
+/// An upright square showing a whole picture, for flat items on the ground.
+pub fn flat_mesh(size: f32) -> MeshData {
+    let mut mesh = MeshData::default();
+    let (dir, _, corners) = FACES[4];
+    let points = corners.map(|c| [(c[0] - 0.5) * size, (c[1] - 0.5) * size, 0.0]);
+    let uvs = corners.map(|c| face_uv(dir, c));
+    mesh.square(points, dir, [[1.0; 3]; 4], uvs);
     mesh
 }
 
@@ -462,6 +482,22 @@ mod tests {
                 assert_outwards(&m);
             }
         }
+    }
+
+    #[test]
+    fn dropped_items_have_shapes() {
+        let cube = block_mesh(Block::Grass, 0.25);
+        assert_eq!(cube.indices.len(), 36);
+        assert_outwards(&cube);
+        assert!(
+            cube.positions
+                .iter()
+                .all(|p| p.iter().all(|v| v.abs() == 0.125))
+        );
+        let flat = flat_mesh(0.4);
+        assert_eq!(flat.indices.len(), 6);
+        assert_outwards(&flat);
+        assert!(flat.uvs.contains(&[0.0, 0.0]) && flat.uvs.contains(&[1.0, 1.0]));
     }
 
     #[test]

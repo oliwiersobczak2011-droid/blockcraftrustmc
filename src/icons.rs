@@ -8,13 +8,21 @@ pub const ICON: usize = 64;
 
 /// Pictures for items and the screen that are not blocks, in the order they
 /// follow the block icons.
-pub const ITEM_NAMES: [&str; 5] = ["porkchop", "beef", "heart", "heart_empty", "bubble"];
+pub const ITEM_NAMES: [&str; 7] = [
+    "porkchop",
+    "beef",
+    "stick",
+    "coal",
+    "heart",
+    "heart_empty",
+    "bubble",
+];
 /// Places in the list of icons made by `textures::load`.
-pub const HEART: usize = Block::COUNT + 2;
-pub const EMPTY_HEART: usize = Block::COUNT + 3;
-pub const BUBBLE: usize = Block::COUNT + 4;
+pub const HEART: usize = Block::COUNT + 4;
+pub const EMPTY_HEART: usize = Block::COUNT + 5;
+pub const BUBBLE: usize = Block::COUNT + 6;
 /// Made from the two hearts, after the loaded pictures.
-pub const HALF_HEART: usize = Block::COUNT + 5;
+pub const HALF_HEART: usize = Block::COUNT + 7;
 
 /// A texture stretched over a whole icon, keeping sharp pixels.
 pub fn flat(picture: &Picture) -> Vec<u8> {
@@ -95,6 +103,19 @@ mod tests {
     use crate::atlas::NAMES;
 
     #[test]
+    fn item_pictures_are_where_items_expect_them() {
+        use crate::inventory::{Food, Item};
+        let name = |item: Item| ITEM_NAMES[item.icon() - Block::COUNT];
+        assert_eq!(name(Item::Food(Food::Porkchop)), "porkchop");
+        assert_eq!(name(Item::Food(Food::Beef)), "beef");
+        assert_eq!((name(Item::Stick), name(Item::Coal)), ("stick", "coal"));
+        assert_eq!(ITEM_NAMES[HEART - Block::COUNT], "heart");
+        assert_eq!(ITEM_NAMES[EMPTY_HEART - Block::COUNT], "heart_empty");
+        assert_eq!(ITEM_NAMES[BUBBLE - Block::COUNT], "bubble");
+        assert_eq!(HALF_HEART, Block::COUNT + ITEM_NAMES.len());
+    }
+
+    #[test]
     fn flat_icons_and_half_hearts() {
         let mut picture = Picture {
             width: 4,
@@ -120,14 +141,14 @@ mod tests {
             .map(|i| Picture {
                 width: 4,
                 height: 4,
-                rgba: [100 + i as u8 * 10, 0, 0, 255].repeat(16),
+                rgba: [100 + i as u8 * 5, 0, 0, 255].repeat(16),
             })
             .collect();
         let icon = draw(Block::Grass, &pictures);
         let red = |x: usize, y: usize| icon[(y * ICON + x) * 4];
         assert_eq!(red(32, 16), 100); // top uses grass_top
-        assert_eq!(red(16, 40), 88); // left uses grass_side at 80%
-        assert_eq!(red(48, 40), 66); // right uses grass_side at 60%
+        assert_eq!(red(16, 40), 84); // left uses grass_side at 80%
+        assert_eq!(red(48, 40), 63); // right uses grass_side at 60%
         assert_eq!(icon[3], 0); // the corner is empty
         assert!(draw(Block::Air, &pictures).iter().all(|&b| b == 0));
     }

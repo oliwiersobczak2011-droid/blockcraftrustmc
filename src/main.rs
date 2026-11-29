@@ -4,17 +4,25 @@
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod atlas;
+mod audio;
+mod chat;
+mod chat_ui;
+mod commands;
+mod crafting;
 mod creatures;
+mod drops;
 mod game;
 mod hud;
 mod icons;
 mod inventory;
+mod items;
 mod light;
 mod menu;
 mod mesh;
 mod mobs;
 mod save;
 mod settings;
+mod sounds;
 mod survival;
 mod textures;
 mod water;
@@ -30,6 +38,7 @@ use bevy::{
     time::Real,
     window::{MonitorSelection, PresentMode, PrimaryWindow, WindowMode},
 };
+use chat::Chat;
 use game::{Game, Input};
 use inventory::Item;
 use light::Light;
@@ -54,6 +63,8 @@ enum Screen {
     CreateWorld,
     Playing,
     Inventory,
+    /// Typing in the chat.
+    Chat,
     Paused,
     /// Settings opened from the main menu.
     Settings,
@@ -79,20 +90,28 @@ struct Session {
     game: Game,
     light: Light,
     unsaved_seconds: f32,
-    /// Textures that failed to load, shown in the info panel.
-    texture_problems: Vec<String>,
+    /// Chat messages, which are not saved.
+    chat: Chat,
+    /// Files that failed to load, shown in the info panel.
+    problems: Vec<String>,
 }
 
 impl Session {
     fn new(name: String, path: PathBuf, game: Game) -> Self {
         let light = Light::compute(&game.world);
+        let mut chat = Chat::default();
+        chat.show(
+            "Press T to chat. /help lists the commands.",
+            chat::Kind::Reply,
+        );
         Session {
             name,
             path,
             game,
             light,
             unsaved_seconds: 0.0,
-            texture_problems: Vec::new(),
+            chat,
+            problems: Vec::new(),
         }
     }
 
@@ -173,17 +192,25 @@ fn main() {
         .insert_resource(Options(Settings::load(&settings_path())))
         .init_resource::<hud::Icons>()
         .init_resource::<creatures::Creatures>()
-        .add_systems(Startup, setup)
+        .init_resource::<items::DroppedItems>()
+        .init_resource::<audio::Sounds>()
+        .add_systems(Startup, (setup, audio::setup))
         // Menu systems come after gameplay, so a click on a menu button never
         // also breaks a block.
         .add_systems(
             Update,
             (
-                (look, movement, interact, select_block, autosave)
-                    .chain()
-                    .run_if(playing),
+                (
+                    look.run_if(playing),
+                    movement.run_if(running),
+                    interact.run_if(playing),
+                    select_block.run_if(playing),
+                    autosave.run_if(running),
+                )
+                    .chain(),
                 update_hud.run_if(resource_exists::<Session>),
                 menu::keys,
+                chat_ui::typing,
                 menu::typing,
                 menu::clicks,
                 menu::draw,
@@ -192,8 +219,12 @@ fn main() {
                 hud::inventory_input.run_if(in_inventory),
                 hud::draw_items,
                 hud::follow_mouse,
+                chat_ui::draw,
                 overlays,
                 creatures::draw,
+                items::draw,
+                audio::reload,
+                audio::play,
             )
                 .chain(),
         )
@@ -207,6 +238,11 @@ fn playing(screen: Res<Screen>) -> bool {
 
 fn in_inventory(screen: Res<Screen>) -> bool {
     *screen == Screen::Inventory
+}
+
+/// The world moves on while the inventory or the chat is open.
+fn running(screen: Res<Screen>) -> bool {
+    matches!(*screen, Screen::Playing | Screen::Inventory | Screen::Chat)
 }
 
 fn setup(
@@ -344,7 +380,7 @@ fn open_world(
     for problem in &loaded.problems {
         warn!("{problem}");
     }
-    session.texture_problems = loaded.problems;
+    session.problems = loaded.problems;
     chunks.style.see_through = loaded.see_through;
     icons.0 = loaded
         .icons
@@ -442,7 +478,12 @@ fn apply_settings(
     }
     let in_world = matches!(
         *screen,
-        Screen::Playing | Screen::Inventory | Screen::Paused | Screen::PauseSettings | Screen::Dead
+        Screen::Playing
+            | Screen::Inventory
+            | Screen::Chat
+            | Screen::Paused
+            | Screen::PauseSettings
+            | Screen::Dead
     );
     for (mut visibility, info_panel) in &mut game_ui {
         *visibility = if in_world && (settings.info_panel || !info_panel) {
@@ -580,8 +621,11 @@ fn movement(
     mut chunks: ResMut<Chunks>,
     mut camera: Single<&mut Transform, With<Camera3d>>,
 ) {
+    // With the inventory or chat open the keys do not move the player.
+    let active = *screen == Screen::Playing;
+    let held = |key: KeyCode| active && keys.pressed(key);
     let axis = |plus: KeyCode, minus: KeyCode| {
-        f32::from(u8::from(keys.pressed(plus))) - f32::from(u8::from(keys.pressed(minus)))
+        f32::from(u8::from(held(plus))) - f32::from(u8::from(held(minus)))
     };
     let forward = axis(KeyCode::KeyW, KeyCode::KeyS);
     let right = axis(KeyCode::KeyD, KeyCode::KeyA);
@@ -597,15 +641,17 @@ fn movement(
         * speed;
 
     // Returning to the start would be cheating in survival.
-    if keys.just_pressed(KeyCode::KeyR) && !game.survival() {
+    if active && keys.just_pressed(KeyCode::KeyR) && !game.survival() {
         game.player = Player::spawn(&game.world);
     }
     let dt = time.delta_secs().min(LONGEST_STEP);
-    let flowed = game.step(walk.to_array(), keys.pressed(KeyCode::Space), dt);
+    let flowed = game.step(walk.to_array(), held(KeyCode::Space), dt);
 
     camera.translation = Vec3::from_array(game.player.pos) + Vec3::Y * EYE_HEIGHT;
     camera.rotation = Quat::from_euler(EulerRot::YXZ, game.yaw, game.pitch, 0.0);
     if game.dead() {
+        game.let_go();
+        game.close_inventory();
         *screen = Screen::Dead;
     }
     redraw(
@@ -668,7 +714,8 @@ fn overlays(
     let mut progress = None;
     if let Some(session) = session {
         let game = &session.game;
-        if game.vitals.flash > 0.0 && *screen == Screen::Playing {
+        let moving = matches!(*screen, Screen::Playing | Screen::Inventory | Screen::Chat);
+        if game.vitals.flash > 0.0 && moving {
             tint = Some(Color::srgba(0.8, 0.0, 0.0, 0.3));
         } else if game.world.water_at(camera.translation.to_array()) {
             tint = Some(Color::srgba(0.03, 0.16, 0.45, 0.5));
@@ -708,7 +755,8 @@ fn overlays(
     }
 }
 
-/// Number keys and the mouse wheel choose the hotbar slot.
+/// Number keys and the mouse wheel choose the hotbar slot. Q drops the held
+/// item, with Ctrl the whole stack.
 fn select_block(
     keys: Res<ButtonInput<KeyCode>>,
     scroll: Res<AccumulatedMouseScroll>,
@@ -722,6 +770,10 @@ fn select_block(
     if scroll.delta.y != 0.0 {
         let step = if scroll.delta.y > 0.0 { -1 } else { 1 };
         session.game.inventory.scroll(step);
+    }
+    if keys.just_pressed(KeyCode::KeyQ) {
+        let all = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+        session.game.throw_selected(all);
     }
 }
 
@@ -762,8 +814,8 @@ fn update_hud(
         game.seed,
         game.mode,
     );
-    for problem in &session.texture_problems {
-        info.push_str("\nTexture problem: ");
+    for problem in &session.problems {
+        info.push_str("\nFile problem: ");
         info.push_str(problem);
     }
     // Only touch the text when it differs, to avoid needless redraw work.

@@ -1,9 +1,10 @@
 //! Main menu, world list, new world screen and pause menu.
 
 use crate::{
-    Chunks, Options, Screen, Session, hud, open_world, rebuild_world, save,
+    Chunks, Options, Screen, Session, audio, hud, open_world, rebuild_world, save,
     settings::{Change, Settings},
     settings_path,
+    sounds::Sound,
     world::{FLAT_HEIGHTS, Terrain, WorldOptions},
 };
 use bevy::{
@@ -122,9 +123,14 @@ pub fn keys(
                 *screen = Screen::Inventory;
             }
         }
+        Screen::Chat if !window.focused => {
+            if let Some(mut session) = session {
+                pause(&mut session, &mut menu, &mut screen);
+            }
+        }
         Screen::Inventory if escape || inventory || !window.focused => {
             if let Some(mut session) = session {
-                session.game.inventory.stow();
+                session.game.close_inventory();
                 if window.focused {
                     *screen = Screen::Playing;
                 } else {
@@ -202,12 +208,16 @@ pub fn clicks(
     mut chunks: ResMut<Chunks>,
     mut options: ResMut<Options>,
     mut icons: ResMut<hud::Icons>,
+    mut sounds: ResMut<audio::Sounds>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let clicked = buttons
         .iter()
         .find(|(interaction, _)| **interaction == Interaction::Pressed)
         .map(|(_, action)| action.clone());
+    if clicked.is_some() {
+        sounds.play(Sound::Click, 0.6);
+    }
     // Enter works like the Create button.
     let enter = *screen == Screen::CreateWorld && keys.just_pressed(KeyCode::Enter);
     let Some(action) = clicked.or_else(|| enter.then_some(Action::Create)) else {
@@ -381,7 +391,8 @@ pub fn draw(
         return;
     }
     if screen.is_changed() {
-        let playing = *screen == Screen::Playing;
+        // The mouse stays captured while chatting.
+        let playing = matches!(*screen, Screen::Playing | Screen::Chat);
         cursor.grab_mode = if playing {
             CursorGrabMode::Locked
         } else {
@@ -392,7 +403,7 @@ pub fn draw(
     for entity in &old {
         commands.entity(entity).despawn();
     }
-    if matches!(*screen, Screen::Playing | Screen::Inventory) {
+    if matches!(*screen, Screen::Playing | Screen::Inventory | Screen::Chat) {
         return;
     }
 
@@ -489,7 +500,7 @@ pub fn draw(
                     );
                 }
             }
-            Screen::Playing | Screen::Inventory => {}
+            Screen::Playing | Screen::Inventory | Screen::Chat => {}
         });
 }
 
@@ -556,6 +567,11 @@ fn settings_list(root: &mut ChildSpawnerCommands, menu: &Menu, settings: Setting
             format!("Mouse speed: {}%", settings.mouse_speed),
             Change::MouseSpeed(-10),
             Change::MouseSpeed(10),
+        ),
+        (
+            format!("Sound volume: {}%", settings.volume),
+            Change::Volume(-10),
+            Change::Volume(10),
         ),
     ];
     for (label, less, more) in numbers {

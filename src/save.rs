@@ -1,8 +1,9 @@
 //! Saved worlds: the file format and the saves folder. No Bevy here.
 
 use crate::{
+    drops::Drops,
     game::Game,
-    inventory::{Inventory, STACK, Stack},
+    inventory::{HOTBAR, Inventory, STACK, Stack},
     mobs::Herd,
     survival::{MAX_AIR, MAX_HEALTH},
     world::{Block, Mode, Player, World, WorldOptions},
@@ -14,7 +15,9 @@ use std::{
 };
 
 /// First bytes of every save file. Change it if the format changes.
-const MAGIC: &[u8; 4] = b"BCW3";
+const MAGIC: &[u8; 4] = b"BCW4";
+/// Version 0.8: no crafting grid and no items on the ground.
+const THIRD_MAGIC: &[u8; 4] = b"BCW3";
 /// Version 0.5 to 0.7: no mode, health or animals.
 const SECOND_MAGIC: &[u8; 4] = b"BCW2";
 /// Version 0.4 and older: no inventory, only the selected block.
@@ -48,6 +51,7 @@ impl Game {
         out.push(self.vitals.health);
         out.extend(self.vitals.air.to_le_bytes());
         self.herd.write(&mut out);
+        self.drops.write(&mut out);
         self.world.write_runs(&mut out);
         out
     }
@@ -56,7 +60,8 @@ impl Game {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let (magic, mut rest) = bytes.split_first_chunk::<4>()?;
         let version = match magic {
-            MAGIC => 3,
+            MAGIC => 4,
+            THIRD_MAGIC => 3,
             SECOND_MAGIC => 2,
             FIRST_MAGIC => 1,
             _ => return None,
@@ -81,16 +86,19 @@ impl Game {
                     count: STACK,
                 })
             });
-            inventory.selected = found?;
+            inventory.selected = found.filter(|&slot| slot < HOTBAR)?;
             inventory
+        } else if version < 4 {
+            Inventory::read(&take::<{ Inventory::OLD_BYTES }>(&mut rest)?)?
         } else {
-            Inventory::read(&take(&mut rest)?)?
+            Inventory::read(&take::<{ Inventory::BYTES }>(&mut rest)?)?
         };
         // Worlds from before survival mode are creative worlds.
         let mut mode = Mode::Creative;
         let (mut health, mut air) = (MAX_HEALTH, MAX_AIR);
         let mut herd = None;
-        if version == 3 {
+        let mut drops = Drops::default();
+        if version >= 3 {
             mode = match take::<1>(&mut rest)? {
                 [0] => Mode::Survival,
                 [1] => Mode::Creative,
@@ -102,6 +110,9 @@ impl Game {
                 return None;
             }
             herd = Some(Herd::read(&mut rest, seed)?);
+            if version >= 4 {
+                drops = Drops::read(&mut rest)?;
+            }
         } else {
             inventory.offer_stack(Block::Water);
         }
@@ -120,6 +131,9 @@ impl Game {
         game.vitals.health = health;
         game.vitals.air = air.clamp(0.0, MAX_AIR);
         game.herd = herd;
+        game.drops = drops;
+        // Saved while the inventory was open.
+        game.close_inventory();
         // Saved on the death screen: start again.
         if game.dead() {
             game.respawn();
@@ -205,7 +219,11 @@ pub fn save(path: &Path, game: &Game) -> io::Result<()> {
         fs::create_dir_all(dir)?;
     }
     // Keep a copy of a world from an older version before replacing it.
-    for (magic, extension) in [(FIRST_MAGIC, "old"), (SECOND_MAGIC, "v2.old")] {
+    for (magic, extension) in [
+        (FIRST_MAGIC, "old"),
+        (SECOND_MAGIC, "v2.old"),
+        (THIRD_MAGIC, "v3.old"),
+    ] {
         let backup = path.with_extension(extension);
         if !backup.exists() && fs::read(path).is_ok_and(|bytes| bytes.starts_with(magic)) {
             fs::copy(path, backup)?;
@@ -326,6 +344,58 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The inventory as versions before 0.9 stored it.
+    fn old_inventory(inventory: &Inventory) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        inventory.write(&mut bytes);
+        bytes.drain(Inventory::OLD_BYTES - 2..Inventory::BYTES - 2);
+        bytes
+    }
+
+    #[test]
+    fn items_on_the_ground_are_kept_and_the_grid_is_put_away() {
+        let mut game = Game::new(9, WorldOptions::default());
+        game.drops.pop(Block::Sand.into(), [10.0, 40.0, 10.0]);
+        game.inventory.held = Some(Stack {
+            item: Block::Wood.into(),
+            count: 5,
+        });
+        let loaded = Game::decode(&game.encode()).unwrap();
+        assert_eq!(loaded.drops.list.len(), 1);
+        assert_eq!(loaded.drops.list[0].pos, [10.0, 40.0, 10.0]);
+        assert_eq!(loaded.inventory.held, None);
+        assert_eq!(loaded.inventory.selected_block(), Some(Block::Wood));
+    }
+
+    #[test]
+    fn version_three_worlds_still_load() {
+        let dir = folder("third");
+        let path = path_for(&dir, "Third");
+        let mut game = Game::new(8, WorldOptions::default());
+        game.inventory.add(Block::Dirt);
+        game.vitals.damage(4);
+        let now = game.encode();
+        let mut bytes = THIRD_MAGIC.to_vec();
+        bytes.extend(&now[4..32]);
+        bytes.extend(old_inventory(&game.inventory));
+        // Mode, health, air and the animals did not change.
+        let mut tail = Vec::new();
+        game.herd.write(&mut tail);
+        let start = 32 + Inventory::BYTES;
+        bytes.extend(&now[start..start + 6 + tail.len()]);
+        game.world.write_runs(&mut bytes);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!((loaded.mode, loaded.vitals.health), (Mode::Survival, 16));
+        assert!(loaded.inventory == game.inventory);
+        assert!(loaded.world == game.world);
+        assert!(loaded.drops.list.is_empty());
+        save(&path, &loaded).unwrap();
+        assert_eq!(fs::read(path.with_extension("v3.old")).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn survival_health_and_animals_are_kept() {
         let mut game = Game::new(9, WorldOptions::default());
@@ -353,7 +423,8 @@ mod tests {
         // The old layout had no water item.
         game.inventory.slots[8] = None;
         let mut bytes = SECOND_MAGIC.to_vec();
-        bytes.extend(&game.encode()[4..32 + Inventory::BYTES]);
+        bytes.extend(&game.encode()[4..32]);
+        bytes.extend(old_inventory(&game.inventory));
         game.world.write_runs(&mut bytes);
         fs::create_dir_all(&dir).unwrap();
         fs::write(&path, &bytes).unwrap();
@@ -361,6 +432,7 @@ mod tests {
         assert_eq!(loaded.mode, Mode::Creative);
         assert!(loaded.world == game.world);
         assert!(!loaded.herd.mobs.is_empty());
+        // The same items, with water back in a free slot.
         assert!(loaded.inventory == Inventory::starter());
         save(&path, &loaded).unwrap();
         assert!(load(&path).is_ok());

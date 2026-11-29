@@ -2,7 +2,7 @@
 //! No Bevy here.
 
 /// Names of the PNG files. The order gives each texture its tile number.
-pub const NAMES: [&str; 15] = [
+pub const NAMES: [&str; 19] = [
     "grass_top",
     "grass_side",
     "dirt",
@@ -18,6 +18,10 @@ pub const NAMES: [&str; 15] = [
     "pig_face",
     "cow",
     "cow_face",
+    "planks",
+    "sandstone",
+    "stone_bricks",
+    "coal_ore",
 ];
 
 pub const MIN_SIZE: u32 = 4;
@@ -29,7 +33,7 @@ const TILE: usize = 128;
 /// border, so neighbouring textures never bleed into each other.
 const CELL: usize = 256;
 const BORDER: usize = (CELL - TILE) / 2;
-const COLUMNS: usize = 4;
+const COLUMNS: usize = 8;
 const ROWS: usize = 4;
 pub const WIDTH: usize = COLUMNS * CELL;
 pub const HEIGHT: usize = ROWS * CELL;
@@ -180,7 +184,9 @@ mod tests {
 
     #[test]
     fn smaller_copies_have_the_right_size_and_colour() {
-        let pictures: Vec<Picture> = (0..16).map(|_| plain(16, [90, 140, 30, 255])).collect();
+        let pictures: Vec<Picture> = (0..COLUMNS * ROWS)
+            .map(|_| plain(16, [90, 140, 30, 255]))
+            .collect();
         let atlas = build(&pictures);
         let expected: usize = (0..MIP_LEVELS)
             .map(|l| (WIDTH >> l) * (HEIGHT >> l) * 4)

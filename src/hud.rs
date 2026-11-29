@@ -4,7 +4,8 @@ use crate::{
     Screen, Session,
     icons::{BUBBLE, EMPTY_HEART, HALF_HEART, HEART},
     inventory::{
-        HOTBAR, Inventory, PANEL_HEIGHT, PANEL_WIDTH, SLOT, SLOTS, Stack, slot_at, slot_position,
+        ARROW, HOTBAR, Inventory, PANEL_HEIGHT, PANEL_WIDTH, RESULT, SLOT, SLOTS, Stack, on_panel,
+        slot_at, slot_position,
     },
     survival::{MAX_AIR, MAX_HEALTH},
 };
@@ -53,40 +54,77 @@ struct Bars {
 #[derive(Default)]
 pub struct Drawn(Option<(Screen, Inventory, Option<usize>, Option<Bars>)>);
 
-fn hovered_slot(window: &Window) -> Option<usize> {
+/// The mouse position, measured from the inventory panel's top left corner.
+fn panel_point(window: &Window) -> Option<[f32; 2]> {
     let mouse = window.cursor_position()?;
     let corner = Vec2::new(
         (window.width() - PANEL_WIDTH) / 2.0,
         (window.height() - PANEL_HEIGHT) / 2.0,
     );
-    slot_at((mouse - corner).to_array())
+    Some((mouse - corner).to_array())
 }
 
-/// Mouse and number keys while the inventory is open.
+/// What a slot shows, including the crafting result.
+fn contents(inventory: &Inventory, slot: usize) -> Option<Stack> {
+    if slot == RESULT {
+        inventory.result()
+    } else {
+        inventory.slots.get(slot).copied().flatten()
+    }
+}
+
+/// Mouse and keys while the inventory is open.
 pub fn inventory_input(
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut session: ResMut<Session>,
 ) {
-    let Some(slot) = hovered_slot(&window) else {
+    let Some(point) = panel_point(&window) else {
         return;
     };
+    let left = mouse.just_pressed(MouseButton::Left);
+    let right = mouse.just_pressed(MouseButton::Right);
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    if mouse.just_pressed(MouseButton::Left) {
-        let inventory = &mut session.game.inventory;
-        if shift {
-            inventory.shift_click(slot);
-        } else {
-            inventory.left_click(slot);
+    let control = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let drop = keys.just_pressed(KeyCode::KeyQ);
+    let game = &mut session.game;
+    // A click next to the panel drops what the mouse carries.
+    if !on_panel(point) {
+        if left || right {
+            game.throw_held(left);
         }
-    } else if mouse.just_pressed(MouseButton::Right) {
-        session.game.inventory.right_click(slot);
+        return;
+    }
+    let Some(slot) = slot_at(point) else {
+        return;
+    };
+    if slot == RESULT {
+        if left && shift {
+            game.inventory.shift_result();
+        } else if left || right {
+            game.inventory.click_result();
+        } else if drop {
+            game.throw_result();
+        }
+        return;
+    }
+    if left {
+        if shift {
+            game.inventory.shift_click(slot);
+        } else {
+            game.inventory.left_click(slot);
+        }
+    } else if right {
+        game.inventory.right_click(slot);
+    }
+    if drop {
+        game.throw_slot(slot, control);
     }
     // A number key swaps the slot under the mouse with that hotbar slot.
     for (number, key) in NUMBER_KEYS.into_iter().enumerate() {
         if keys.just_pressed(key) {
-            session.game.inventory.slots.swap(slot, number);
+            game.inventory.slots.swap(slot, number);
         }
     }
 }
@@ -103,7 +141,12 @@ pub fn draw_items(
 ) {
     let visible = matches!(
         *screen,
-        Screen::Playing | Screen::Inventory | Screen::Paused | Screen::PauseSettings | Screen::Dead
+        Screen::Playing
+            | Screen::Inventory
+            | Screen::Chat
+            | Screen::Paused
+            | Screen::PauseSettings
+            | Screen::Dead
     );
     let Some(session) = session.filter(|_| visible) else {
         if drawn.0.take().is_some() {
@@ -115,7 +158,7 @@ pub fn draw_items(
     };
     let inventory = &session.game.inventory;
     let hovered = if *screen == Screen::Inventory {
-        hovered_slot(&window)
+        panel_point(&window).and_then(slot_at)
     } else {
         None
     };
@@ -300,7 +343,13 @@ fn draw_inventory(
                 20.0,
                 EDGE_DARK,
             ));
-            for slot in 0..SLOTS {
+            let [grid, _] = slot_position(SLOTS);
+            panel
+                .spawn(area(grid + 2.0, 9.0, 200.0, 24.0))
+                .with_child(text("Crafting", 20.0, EDGE_DARK));
+            arrow(panel, ARROW);
+            // Every slot, and the crafting result after the last one.
+            for slot in 0..=RESULT {
                 let [x, y] = slot_position(slot);
                 let fill = if hovered == Some(slot) {
                     SLOT_HOVER
@@ -312,11 +361,27 @@ fn draw_inventory(
                 rect(panel, x + 2.0, y + 2.0, size, size, EDGE_LIGHT);
                 rect(panel, x + 2.0, y + 2.0, size - 3.0, size - 3.0, EDGE_DARK);
                 rect(panel, x + 5.0, y + 5.0, size - 6.0, size - 6.0, fill);
-                if let Some(stack) = inventory.slots[slot] {
+                if let Some(stack) = contents(inventory, slot) {
                     item(panel, icons, stack, x + 8.0, y + 8.0, SLOT - 16.0);
                 }
             }
         });
+}
+
+/// The arrow from the crafting grid to its result.
+fn arrow(panel: &mut ChildSpawnerCommands, [x, y]: [f32; 2]) {
+    rect(panel, x, y + 11.0, 24.0, 8.0, EDGE_DARK);
+    for step in 0..5 {
+        let step = step as f32 * 3.0;
+        rect(
+            panel,
+            x + 24.0 + step,
+            y + step,
+            3.0,
+            30.0 - step * 2.0,
+            EDGE_DARK,
+        );
+    }
 }
 
 /// The carried stack, or the name of the item under the mouse.
@@ -336,7 +401,7 @@ fn draw_pointer(
                 GlobalZIndex(30),
             ))
             .with_children(|held| item(held, icons, stack, 0.0, 0.0, size));
-    } else if let Some(stack) = hovered.and_then(|slot| inventory.slots[slot]) {
+    } else if let Some(stack) = hovered.and_then(|slot| contents(inventory, slot)) {
         commands
             .spawn((
                 ItemUi,

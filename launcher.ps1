@@ -191,14 +191,21 @@ function Install-LatestBuild {
         if (-not (Test-Path -LiteralPath $newExe)) { throw 'The build has no blockcraft.exe.' }
         Assert-GameClosed
 
-        # Only missing textures are added, so your own are never replaced.
-        # Saves and settings are not touched at all.
-        $textures = Join-Path $root 'data\textures'
-        New-Item -ItemType Directory -Force -Path $textures | Out-Null
-        foreach ($file in Get-ChildItem -LiteralPath (Join-Path $unpacked 'data\textures') -File) {
-            $target = Join-Path $textures $file.Name
-            if (-not (Test-Path -LiteralPath $target)) {
-                Copy-Item -LiteralPath $file.FullName -Destination $target
+        # Only missing textures and sounds are added, so your own are never
+        # replaced. Saves and settings are not touched at all.
+        foreach ($kind in 'textures', 'sounds') {
+            $source = Join-Path $unpacked "data\$kind"
+            if (-not (Test-Path -LiteralPath $source)) { continue }
+            $folder = Join-Path $root "data\$kind"
+            New-Item -ItemType Directory -Force -Path $folder | Out-Null
+            foreach ($file in Get-ChildItem -LiteralPath $source -File) {
+                # A sound of your own also counts with the other file ending.
+                $names = @($file.Name)
+                if ($kind -eq 'sounds') { $names = "$($file.BaseName).wav", "$($file.BaseName).ogg" }
+                $taken = $names | Where-Object { Test-Path -LiteralPath (Join-Path $folder $_) }
+                if (-not $taken) {
+                    Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $folder $file.Name)
+                }
             }
         }
 
