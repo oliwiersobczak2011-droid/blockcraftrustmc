@@ -2,9 +2,11 @@
 
 use crate::{
     Screen, Session,
+    icons::{BUBBLE, EMPTY_HEART, HALF_HEART, HEART},
     inventory::{
         HOTBAR, Inventory, PANEL_HEIGHT, PANEL_WIDTH, SLOT, SLOTS, Stack, slot_at, slot_position,
     },
+    survival::{MAX_AIR, MAX_HEALTH},
 };
 use bevy::{ecs::hierarchy::ChildSpawnerCommands, prelude::*, window::PrimaryWindow};
 
@@ -26,7 +28,7 @@ const SLOT_HOVER: Color = Color::srgb(0.75, 0.75, 0.75);
 const EDGE_LIGHT: Color = Color::WHITE;
 const EDGE_DARK: Color = Color::srgb(0.22, 0.22, 0.22);
 
-/// Item pictures, indexed by block number.
+/// Item and screen pictures, in the order made by `textures::load`.
 #[derive(Resource, Default)]
 pub struct Icons(pub Vec<Handle<Image>>);
 
@@ -38,9 +40,18 @@ pub struct ItemUi;
 #[derive(Component)]
 pub struct FollowMouse(Vec2);
 
-/// What is on screen now: the screen, the items and the slot under the mouse.
+/// Health and bubbles of a survival world.
+#[derive(Clone, Copy, PartialEq)]
+struct Bars {
+    health: u8,
+    /// Only shown while some air is missing.
+    bubbles: Option<u8>,
+}
+
+/// What is on screen now: the screen, the items, the slot under the mouse and
+/// the bars.
 #[derive(Default)]
-pub struct Drawn(Option<(Screen, Inventory, Option<usize>)>);
+pub struct Drawn(Option<(Screen, Inventory, Option<usize>, Option<Bars>)>);
 
 fn hovered_slot(window: &Window) -> Option<usize> {
     let mouse = window.cursor_position()?;
@@ -92,7 +103,7 @@ pub fn draw_items(
 ) {
     let visible = matches!(
         *screen,
-        Screen::Playing | Screen::Inventory | Screen::Paused | Screen::PauseSettings
+        Screen::Playing | Screen::Inventory | Screen::Paused | Screen::PauseSettings | Screen::Dead
     );
     let Some(session) = session.filter(|_| visible) else {
         if drawn.0.take().is_some() {
@@ -108,37 +119,47 @@ pub fn draw_items(
     } else {
         None
     };
-    if let Some((last_screen, last_inventory, last_hovered)) = &drawn.0 {
+    let vitals = &session.game.vitals;
+    let bars = session.game.survival().then(|| Bars {
+        health: vitals.health,
+        bubbles: (vitals.air < MAX_AIR).then(|| (vitals.air / MAX_AIR * 10.0).ceil() as u8),
+    });
+    if let Some((last_screen, last_inventory, last_hovered, last_bars)) = &drawn.0 {
         if !icons.is_changed()
             && *last_screen == *screen
             && last_inventory == inventory
             && *last_hovered == hovered
+            && *last_bars == bars
         {
             return;
         }
     }
-    drawn.0 = Some((*screen, inventory.clone(), hovered));
+    drawn.0 = Some((*screen, inventory.clone(), hovered, bars));
     for entity in &old {
         commands.entity(entity).despawn();
     }
 
     draw_hotbar(&mut commands, inventory, &icons);
+    if let Some(bars) = bars {
+        draw_bars(&mut commands, bars, &icons);
+    }
     if *screen == Screen::Playing {
-        // Name of the held item above the hotbar.
-        if let Some(block) = inventory.selected_block() {
+        // Name of the held item above the hotbar and the bars.
+        let above = if bars.is_some() { 54.0 } else { 24.0 };
+        if let Some(held) = inventory.selected_item() {
             commands
                 .spawn((
                     ItemUi,
                     Node {
                         position_type: PositionType::Absolute,
                         width: Val::Percent(100.0),
-                        bottom: Val::Px(SLOT + 24.0),
+                        bottom: Val::Px(SLOT + above),
                         justify_content: JustifyContent::Center,
                         ..default()
                     },
                     GlobalZIndex(5),
                 ))
-                .with_child(text(block.name(), 18.0, Color::WHITE));
+                .with_child(text(held.name(), 18.0, Color::WHITE));
         }
     }
     if *screen == Screen::Inventory {
@@ -184,6 +205,50 @@ fn draw_hotbar(commands: &mut Commands, inventory: &Inventory, icons: &Icons) {
             rect(bar, x, outer - 5.0, outer, 5.0, Color::WHITE);
             rect(bar, x, 0.0, 5.0, outer, Color::WHITE);
             rect(bar, x + outer - 5.0, 0.0, 5.0, outer, Color::WHITE);
+        });
+}
+
+fn picture(parent: &mut ChildSpawnerCommands, icons: &Icons, index: usize, x: f32, size: f32) {
+    if let Some(icon) = icons.0.get(index) {
+        parent.spawn((area(x, 0.0, size, size), ImageNode::new(icon.clone())));
+    }
+}
+
+/// Hearts above the left half of the hotbar and bubbles above the right.
+fn draw_bars(commands: &mut Commands, bars: Bars, icons: &Icons) {
+    const SIZE: f32 = 20.0;
+    let width = SLOT * HOTBAR as f32 + 6.0;
+    commands
+        .spawn((
+            ItemUi,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(50.0),
+                bottom: Val::Px(SLOT + 22.0),
+                margin: UiRect {
+                    left: Val::Px(-width / 2.0),
+                    ..default()
+                },
+                width: Val::Px(width),
+                height: Val::Px(SIZE),
+                ..default()
+            },
+            GlobalZIndex(5),
+        ))
+        .with_children(|row| {
+            for heart in 0..MAX_HEALTH / 2 {
+                let index = match bars.health.saturating_sub(heart * 2) {
+                    0 => EMPTY_HEART,
+                    1 => HALF_HEART,
+                    _ => HEART,
+                };
+                let x = f32::from(heart) * (SIZE + 1.0);
+                picture(row, icons, index, x, SIZE);
+            }
+            for bubble in 0..bars.bubbles.unwrap_or(0) {
+                let x = width - SIZE - f32::from(bubble) * (SIZE + 1.0);
+                picture(row, icons, BUBBLE, x, SIZE);
+            }
         });
 }
 
@@ -285,7 +350,7 @@ fn draw_pointer(
                 BackgroundColor(Color::srgba(0.08, 0.02, 0.14, 0.94)),
                 GlobalZIndex(30),
             ))
-            .with_child(text(stack.block.name(), 16.0, Color::WHITE));
+            .with_child(text(stack.item.name(), 16.0, Color::WHITE));
     }
 }
 
@@ -332,7 +397,7 @@ fn text(content: &str, size: f32, color: Color) -> (Text, TextFont, TextColor) {
 
 /// An item picture with its count in the bottom right corner.
 fn item(parent: &mut ChildSpawnerCommands, icons: &Icons, stack: Stack, x: f32, y: f32, size: f32) {
-    if let Some(icon) = icons.0.get(stack.block as usize) {
+    if let Some(icon) = icons.0.get(stack.item.icon()) {
         parent.spawn((area(x, y, size, size), ImageNode::new(icon.clone())));
     }
     if stack.count > 1 {

@@ -9,8 +9,82 @@ pub const SLOTS: usize = 36;
 pub const STACK: u8 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Food {
+    Porkchop,
+    Beef,
+}
+
+/// Item numbers from here up are food, below are blocks.
+const FIRST_FOOD: u8 = 128;
+
+impl Food {
+    pub const ALL: [Food; 2] = [Food::Porkchop, Food::Beef];
+
+    /// Health points given back by eating one.
+    pub fn heals(self) -> u8 {
+        4
+    }
+}
+
+/// Anything that fits in an inventory slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Item {
+    Block(Block),
+    Food(Food),
+}
+
+impl From<Block> for Item {
+    fn from(block: Block) -> Item {
+        Item::Block(block)
+    }
+}
+
+impl From<Food> for Item {
+    fn from(food: Food) -> Item {
+        Item::Food(food)
+    }
+}
+
+impl Item {
+    /// The number used in save files.
+    pub fn id(self) -> u8 {
+        match self {
+            Item::Block(block) => block as u8,
+            Item::Food(food) => FIRST_FOOD + food as u8,
+        }
+    }
+
+    /// Air and flowing water are not items.
+    pub fn from_id(id: u8) -> Option<Item> {
+        if id >= FIRST_FOOD {
+            let food = Food::ALL.get(usize::from(id - FIRST_FOOD))?;
+            return Some(Item::Food(*food));
+        }
+        let block = Block::from_id(id)?;
+        let flowing = block.water_level().is_some_and(|level| level > 0);
+        (block != Block::Air && !flowing).then_some(Item::Block(block))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Item::Block(block) => block.name(),
+            Item::Food(Food::Porkchop) => "Raw porkchop",
+            Item::Food(Food::Beef) => "Raw beef",
+        }
+    }
+
+    /// Where its picture is in the list made by `textures::load`.
+    pub fn icon(self) -> usize {
+        match self {
+            Item::Block(block) => block as usize,
+            Item::Food(food) => Block::COUNT + food as usize,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Stack {
-    pub block: Block,
+    pub item: Item,
     pub count: u8,
 }
 
@@ -32,7 +106,7 @@ impl Inventory {
         }
     }
 
-    /// What a new world begins with: a full stack of every block.
+    /// What a new creative world begins with: a full stack of every block.
     pub fn starter() -> Self {
         let mut inventory = Inventory::empty();
         let blocks = [
@@ -44,21 +118,30 @@ impl Inventory {
             Block::Sand,
             Block::Torch,
             Block::Glowstone,
+            Block::Water,
         ];
         for (slot, block) in blocks.into_iter().enumerate() {
             inventory.slots[slot] = Some(Stack {
-                block,
+                item: block.into(),
                 count: STACK,
             });
         }
         inventory
     }
 
-    pub fn selected_block(&self) -> Option<Block> {
-        self.slots[self.selected].map(|stack| stack.block)
+    pub fn selected_item(&self) -> Option<Item> {
+        self.slots[self.selected].map(|stack| stack.item)
     }
 
-    /// Takes one block from the selected slot.
+    /// The selected item, if it is a block.
+    pub fn selected_block(&self) -> Option<Block> {
+        match self.selected_item() {
+            Some(Item::Block(block)) => Some(block),
+            _ => None,
+        }
+    }
+
+    /// Takes one item from the selected slot.
     pub fn use_selected(&mut self) {
         if let Some(stack) = &mut self.slots[self.selected] {
             stack.count -= 1;
@@ -79,7 +162,7 @@ impl Inventory {
     fn insert(&mut self, mut stack: Stack, range: std::ops::Range<usize>) -> Option<Stack> {
         for slot in &mut self.slots[range.clone()] {
             if let Some(there) = slot {
-                if there.block == stack.block {
+                if there.item == stack.item {
                     let moved = stack.count.min(STACK - there.count);
                     there.count += moved;
                     stack.count -= moved;
@@ -98,17 +181,34 @@ impl Inventory {
         Some(stack)
     }
 
-    /// Collects one block. If everything is full it is lost.
-    pub fn add(&mut self, block: Block) {
-        if block != Block::Air {
-            self.insert(Stack { block, count: 1 }, 0..SLOTS);
+    /// Collects one item. If everything is full it is lost.
+    pub fn add(&mut self, item: impl Into<Item>) {
+        let item = item.into();
+        if item != Item::Block(Block::Air) {
+            self.insert(Stack { item, count: 1 }, 0..SLOTS);
+        }
+    }
+
+    /// Adds a full stack of an item that is missing, if a slot is free.
+    pub fn offer_stack(&mut self, item: impl Into<Item>) {
+        let item = item.into();
+        let owned = self
+            .slots
+            .iter()
+            .chain([&self.held])
+            .flatten()
+            .any(|stack| stack.item == item);
+        if !owned {
+            if let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(Stack { item, count: STACK });
+            }
         }
     }
 
     /// Pick up, put down, merge or swap a whole stack.
     pub fn left_click(&mut self, slot: usize) {
         match (self.held, self.slots[slot]) {
-            (Some(held), Some(there)) if held.block == there.block => {
+            (Some(held), Some(there)) if held.item == there.item => {
                 let moved = held.count.min(STACK - there.count);
                 self.slots[slot] = Some(Stack {
                     count: there.count + moved,
@@ -143,13 +243,13 @@ impl Inventory {
             (Some(held), there) => {
                 let count = match there {
                     None => 0,
-                    Some(there) if there.block == held.block && there.count < STACK => there.count,
-                    // A different block: swap, like a left click.
-                    Some(there) if there.block != held.block => return self.left_click(slot),
+                    Some(there) if there.item == held.item && there.count < STACK => there.count,
+                    // A different item: swap, like a left click.
+                    Some(there) if there.item != held.item => return self.left_click(slot),
                     Some(_) => return,
                 };
                 self.slots[slot] = Some(Stack {
-                    block: held.block,
+                    item: held.item,
                     count: count + 1,
                 });
                 self.held = (held.count > 1).then_some(Stack {
@@ -181,13 +281,13 @@ impl Inventory {
         }
     }
 
-    /// Two bytes (block number and count) for each slot and the carried stack,
+    /// Two bytes (item number and count) for each slot and the carried stack,
     /// after one byte for the selected slot.
     pub fn write(&self, out: &mut Vec<u8>) {
         out.push(self.selected as u8);
         for stack in self.slots.iter().chain([&self.held]) {
             match stack {
-                Some(stack) => out.extend([stack.block as u8, stack.count]),
+                Some(stack) => out.extend([stack.item.id(), stack.count]),
                 None => out.extend([0, 0]),
             }
         }
@@ -203,13 +303,15 @@ impl Inventory {
             return None;
         }
         for (i, pair) in data[1..].chunks_exact(2).enumerate() {
-            let block = Block::from_id(pair[0])?;
-            let count = pair[1];
-            let stack = match (block, count) {
-                (Block::Air, 0) => None,
-                (Block::Air, _) | (_, 0) => return None,
+            let [id, count] = [pair[0], pair[1]];
+            let stack = match (id, count) {
+                (0, 0) => None,
+                (_, 0) => return None,
                 _ if count > STACK => return None,
-                _ => Some(Stack { block, count }),
+                _ => Some(Stack {
+                    item: Item::from_id(id)?,
+                    count,
+                }),
             };
             if i < SLOTS {
                 inventory.slots[i] = stack;
@@ -254,7 +356,10 @@ mod tests {
     use super::*;
 
     fn stack(block: Block, count: u8) -> Option<Stack> {
-        Some(Stack { block, count })
+        Some(Stack {
+            item: block.into(),
+            count,
+        })
     }
 
     /// How many blocks exist in the inventory, including the carried stack.
@@ -357,6 +462,28 @@ mod tests {
         data[2] = 1;
         data[0] = 9; // no such hotbar slot
         assert!(Inventory::read(&data).is_none());
+    }
+
+    #[test]
+    fn food_stacks_apart_from_blocks_and_keeps_its_number() {
+        let mut inv = Inventory::empty();
+        inv.add(Block::Dirt);
+        inv.add(Food::Beef);
+        inv.add(Food::Beef);
+        inv.add(Food::Porkchop);
+        assert_eq!(inv.slots[1].unwrap().count, 2);
+        assert_eq!(inv.slots[2].unwrap().item.name(), "Raw porkchop");
+        inv.selected = 1;
+        assert_eq!(inv.selected_block(), None);
+        let mut bytes = Vec::new();
+        inv.write(&mut bytes);
+        assert!(Inventory::read(&bytes.try_into().unwrap()).unwrap() == inv);
+        for id in 0..=255 {
+            if let Some(item) = Item::from_id(id) {
+                assert_eq!(item.id(), id);
+            }
+        }
+        assert_eq!(Item::from_id(Block::Water1 as u8), None);
     }
 
     #[test]

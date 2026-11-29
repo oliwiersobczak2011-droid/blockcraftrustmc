@@ -4,7 +4,8 @@
 use crate::{
     atlas,
     light::Light,
-    world::{Block, CHUNK, SIZE_X, SIZE_Y, SIZE_Z, World},
+    mobs::Part,
+    world::{Block, CHUNK, SIZE_X, SIZE_Y, SIZE_Z, World, water_height},
 };
 
 /// Nothing is darker than this.
@@ -12,6 +13,8 @@ const DARKEST: f32 = 0.04;
 /// Colours of the light from the night sky and from torches.
 const NIGHT_SKY: [f32; 3] = [0.20, 0.23, 0.32];
 const LAMP: [f32; 3] = [1.0, 0.88, 0.66];
+/// How solid water looks, from 0 (invisible) to 1.
+const WATER_ALPHA: f32 = 0.72;
 /// Darkening of corners, from "boxed in" to "open".
 const CORNERS: [f32; 4] = [0.5, 0.68, 0.84, 1.0];
 
@@ -86,6 +89,17 @@ fn to_linear(c: f32) -> f32 {
     c.powf(2.2)
 }
 
+/// The colour of light, from the sky and lamp levels (0 to 15) at a place.
+pub fn light_color(sky: f32, lamp: f32, style: &Style) -> [f32; 3] {
+    let curve = |level: f32| (level / f32::from(crate::light::FULL)).powf(1.5);
+    let sky = if style.shadows { curve(sky) } else { 1.0 };
+    let lamp = curve(lamp);
+    std::array::from_fn(|c| {
+        let tint = if style.night { NIGHT_SKY[c] } else { 1.0 };
+        (sky * tint).max(lamp * LAMP[c]).max(DARKEST)
+    })
+}
+
 /// Colour of one corner of a face: the average light of the open cells that
 /// touch it, darkened where blocks box the corner in.
 fn corner_color(
@@ -135,18 +149,8 @@ fn corner_color(
             count += 1.0;
         }
     }
-    let curve = |total: f32| (total / count / f32::from(crate::light::FULL)).powf(1.5);
-    let mut sky = curve(sky);
-    let mut corner_shade = CORNERS[open];
-    if !style.shadows {
-        sky = 1.0;
-        corner_shade = 1.0;
-    }
-    let lamp = curve(lamp);
-    std::array::from_fn(|c| {
-        let tint = if style.night { NIGHT_SKY[c] } else { 1.0 };
-        (sky * tint).max(lamp * LAMP[c]).max(DARKEST) * corner_shade
-    })
+    let corner_shade = if style.shadows { CORNERS[open] } else { 1.0 };
+    light_color(sky / count, lamp / count, style).map(|v| v * corner_shade)
 }
 
 impl MeshData {
@@ -213,7 +217,8 @@ pub fn chunk_mesh(world: &World, light: &Light, cx: i32, cz: i32, style: &Style)
         for z in cz * CHUNK..(cz + 1) * CHUNK {
             for y in 0..SIZE_Y {
                 let block = world.get(x, y, z);
-                if block == Block::Air {
+                // Water is see-through and drawn separately.
+                if block == Block::Air || block.is_water() {
                     continue;
                 }
                 if block == Block::Torch {
@@ -226,6 +231,7 @@ pub fn chunk_mesh(world: &World, light: &Light, cx: i32, cz: i32, style: &Style)
                     let next = world.get(n[0], n[1], n[2]);
                     // Between two equal blocks nothing is drawn, holes or not.
                     let visible = matches!(next, Block::Air | Block::Torch)
+                        || next.is_water()
                         || (next != block && style.see_through[next as usize]);
                     if n[1] < 0 || !visible {
                         continue;
@@ -248,6 +254,111 @@ pub fn chunk_mesh(world: &World, light: &Light, cx: i32, cz: i32, style: &Style)
                 }
             }
         }
+    }
+    mesh
+}
+
+/// The point a chunk's water mesh is measured from. Drawing see-through
+/// things from far to near needs each to have its own position.
+pub fn water_center(cx: i32, cz: i32) -> [f32; 3] {
+    let half = CHUNK as f32 / 2.0;
+    [
+        (cx * CHUNK) as f32 + half,
+        SIZE_Y as f32 / 2.0,
+        (cz * CHUNK) as f32 + half,
+    ]
+}
+
+/// Height of one corner of a water block's surface. Blocks sharing the corner
+/// get the same answer, so the surface has no gaps.
+fn corner_height(world: &World, [x, y, z]: [i32; 3], cx: i32, cz: i32) -> f32 {
+    let (mut total, mut count) = (0.0, 0.0);
+    for nx in [x + cx - 1, x + cx] {
+        for nz in [z + cz - 1, z + cz] {
+            if world.get(nx, y + 1, nz).is_water() {
+                return 1.0;
+            }
+            if let Some(level) = world.get(nx, y, nz).water_level() {
+                total += water_height(level);
+                count += 1.0;
+            }
+        }
+    }
+    total / count
+}
+
+/// The water of one chunk, with positions measured from `water_center`.
+pub fn water_mesh(world: &World, light: &Light, cx: i32, cz: i32, style: &Style) -> MeshData {
+    let mut mesh = MeshData::default();
+    let center = water_center(cx, cz);
+    let tile = Block::Water.tile(0);
+    for x in cx * CHUNK..(cx + 1) * CHUNK {
+        for z in cz * CHUNK..(cz + 1) * CHUNK {
+            for y in 0..SIZE_Y {
+                if !world.get(x, y, z).is_water() {
+                    continue;
+                }
+                for (dir, side_shade, corners) in FACES {
+                    let n = [x + dir[0], y + dir[1], z + dir[2]];
+                    let next = world.get(n[0], n[1], n[2]);
+                    let open = dir[1] == 1
+                        || matches!(next, Block::Air | Block::Torch)
+                        || style.see_through[next as usize];
+                    if n[1] < 0 || next.is_water() || !open {
+                        continue;
+                    }
+                    // Corners within the block, with the top ones lowered.
+                    let shaped = corners.map(|[px, py, pz]| {
+                        let height = if py > 0.5 {
+                            corner_height(world, [x, y, z], px as i32, pz as i32)
+                        } else {
+                            0.0
+                        };
+                        [px, height, pz]
+                    });
+                    let shade = if style.shadows { side_shade } else { 1.0 };
+                    let colors = corners.map(|c| {
+                        corner_color(world, light, style, [x, y, z], dir, c).map(|v| v * shade)
+                    });
+                    let points = shaped.map(|c| {
+                        [
+                            x as f32 + c[0] - center[0],
+                            y as f32 + c[1] - center[1],
+                            z as f32 + c[2] - center[2],
+                        ]
+                    });
+                    let uvs = shaped.map(|c| {
+                        let [u, v] = face_uv(dir, c);
+                        atlas::tile_uv(tile, u, v)
+                    });
+                    mesh.square(points, dir, colors, uvs);
+                }
+            }
+        }
+    }
+    for color in &mut mesh.colors {
+        color[3] = WATER_ALPHA;
+    }
+    mesh
+}
+
+/// One box of an animal, measured from the part's pivot. `skin` and `face`
+/// are tile numbers.
+pub fn part_mesh(part: &Part, skin: usize, face: usize) -> MeshData {
+    let mut mesh = MeshData::default();
+    for (dir, shade, corners) in FACES {
+        let points =
+            corners.map(|c| std::array::from_fn(|a| part.center[a] + (c[a] - 0.5) * part.size[a]));
+        let tile = if part.face && dir == [0, 0, -1] {
+            face
+        } else {
+            skin
+        };
+        let uvs = corners.map(|c| {
+            let [u, v] = face_uv(dir, c);
+            atlas::tile_uv(tile, u, v)
+        });
+        mesh.square(points, dir, [[shade; 3]; 4], uvs);
     }
     mesh
 }
@@ -291,6 +402,68 @@ mod tests {
         chunk_mesh(w, &Light::compute(w), 0, 0, style)
     }
 
+    /// Every triangle must turn the same way as its normal.
+    fn assert_outwards(m: &MeshData) {
+        for t in m.indices.chunks(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| m.positions[t[i] as usize]);
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let cross = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            let n = m.normals[t[0] as usize];
+            assert!(cross[0] * n[0] + cross[1] * n[1] + cross[2] * n[2] > 0.0);
+        }
+    }
+
+    #[test]
+    fn water_is_drawn_apart_from_solid_blocks() {
+        let mut w = World::empty();
+        w.set(3, 3, 3, Block::Water);
+        let water = |w: &World| water_mesh(w, &Light::compute(w), 0, 0, &PLAIN);
+        let m = water(&w);
+        assert_eq!(m.indices.len(), 36);
+        assert!(mesh_of(&w, &PLAIN).indices.is_empty());
+        assert_outwards(&m);
+        assert!(m.colors.iter().all(|c| c[3] == WATER_ALPHA));
+        let center = water_center(0, 0);
+        let top = m
+            .positions
+            .iter()
+            .map(|p| p[1] + center[1])
+            .fold(0.0, f32::max);
+        assert_eq!(top, 3.875);
+        // A neighbouring stream: no face between them, and a shared edge.
+        w.set(4, 3, 3, Block::Water4);
+        let m = water(&w);
+        assert_eq!(m.indices.len(), 60);
+        assert_outwards(&m);
+        let edge: Vec<f32> = (0..m.positions.len())
+            .filter(|&i| m.normals[i][1] == 1.0 && m.positions[i][0] + center[0] == 4.0)
+            .map(|i| m.positions[i][1])
+            .collect();
+        assert_eq!(edge.len(), 4);
+        assert!(edge.iter().all(|&y| y == edge[0]));
+        // The stone face under the water is still there, seen through it.
+        w.set(3, 2, 3, Block::Stone);
+        assert_eq!(mesh_of(&w, &PLAIN).indices.len(), 36);
+    }
+
+    #[test]
+    fn animal_parts_point_outwards_and_have_one_face() {
+        for species in crate::mobs::Species::ALL {
+            let (skin, face) = species.tiles();
+            assert_eq!(atlas::NAMES[face], format!("{}_face", atlas::NAMES[skin]));
+            for part in species.parts() {
+                let m = part_mesh(part, skin, face);
+                assert_eq!(m.indices.len(), 36);
+                assert_outwards(&m);
+            }
+        }
+    }
+
     #[test]
     fn faces_point_outwards() {
         for block in [Block::Dirt, Block::Torch] {
@@ -301,18 +474,7 @@ mod tests {
                 (m.positions.len(), m.uvs.len(), m.indices.len()),
                 (24, 24, 36)
             );
-            for t in m.indices.chunks(3) {
-                let [a, b, c] = [0, 1, 2].map(|i| m.positions[t[i] as usize]);
-                let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-                let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-                let cross = [
-                    u[1] * v[2] - u[2] * v[1],
-                    u[2] * v[0] - u[0] * v[2],
-                    u[0] * v[1] - u[1] * v[0],
-                ];
-                let n = m.normals[t[0] as usize];
-                assert!(cross[0] * n[0] + cross[1] * n[1] + cross[2] * n[2] > 0.0);
-            }
+            assert_outwards(&m);
         }
     }
 
@@ -432,6 +594,7 @@ mod tests {
             for cx in 0..SIZE_X / CHUNK {
                 for cz in 0..SIZE_Z / CHUNK {
                     all.push(((cx, cz), chunk_mesh(w, light, cx, cz, style)));
+                    all.push(((cx, cz), water_mesh(w, light, cx, cz, style)));
                 }
             }
             all
@@ -446,6 +609,7 @@ mod tests {
                 (31, 30, 48, Block::Torch),
                 (127, 46, 127, Block::Stone),
                 (16, 10, 15, Block::Glowstone),
+                (47, 20, 32, Block::Water),
             ] {
                 let mut edited = World::generate(99, Default::default());
                 let block = if edited.get(x, y, z) == Block::Air {

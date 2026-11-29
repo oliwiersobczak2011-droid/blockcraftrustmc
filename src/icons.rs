@@ -6,6 +6,38 @@ use crate::{atlas::Picture, world::Block};
 /// Width and height of an icon in pixels.
 pub const ICON: usize = 64;
 
+/// Pictures for items and the screen that are not blocks, in the order they
+/// follow the block icons.
+pub const ITEM_NAMES: [&str; 5] = ["porkchop", "beef", "heart", "heart_empty", "bubble"];
+/// Places in the list of icons made by `textures::load`.
+pub const HEART: usize = Block::COUNT + 2;
+pub const EMPTY_HEART: usize = Block::COUNT + 3;
+pub const BUBBLE: usize = Block::COUNT + 4;
+/// Made from the two hearts, after the loaded pictures.
+pub const HALF_HEART: usize = Block::COUNT + 5;
+
+/// A texture stretched over a whole icon, keeping sharp pixels.
+pub fn flat(picture: &Picture) -> Vec<u8> {
+    let mut icon = Vec::with_capacity(ICON * ICON * 4);
+    for y in 0..ICON {
+        for x in 0..ICON {
+            let from = ((y * picture.height / ICON) * picture.width + x * picture.width / ICON) * 4;
+            icon.extend_from_slice(&picture.rgba[from..from + 4]);
+        }
+    }
+    icon
+}
+
+/// The left half of one icon and the right half of another.
+pub fn halves(left: &[u8], right: &[u8]) -> Vec<u8> {
+    let mut icon = right.to_vec();
+    for row in 0..ICON {
+        let half = row * ICON * 4..(row * ICON + ICON / 2) * 4;
+        icon[half.clone()].copy_from_slice(&left[half]);
+    }
+    icon
+}
+
 /// A block seen from a corner, showing its top and two sides. A torch is shown
 /// flat. `pictures` are in the order of `atlas::NAMES`.
 pub fn draw(block: Block, pictures: &[Picture]) -> Vec<u8> {
@@ -61,6 +93,25 @@ pub fn draw(block: Block, pictures: &[Picture]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::atlas::NAMES;
+
+    #[test]
+    fn flat_icons_and_half_hearts() {
+        let mut picture = Picture {
+            width: 4,
+            height: 4,
+            rgba: [10, 0, 0, 255].repeat(16),
+        };
+        picture.rgba[4 * 4] = 200; // first pixel of the second row
+        let icon = flat(&picture);
+        assert_eq!(icon.len(), ICON * ICON * 4);
+        assert_eq!((icon[0], icon[16 * ICON * 4]), (10, 200));
+        let other = [99u8; ICON * ICON * 4];
+        let half = halves(&icon, &other);
+        assert_eq!(
+            (half[0], half[(ICON / 2) * 4], half[(ICON - 1) * 4]),
+            (10, 99, 99)
+        );
+    }
 
     #[test]
     fn cube_icons_show_three_shaded_faces() {

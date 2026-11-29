@@ -2,7 +2,7 @@
 
 use crate::{
     atlas::{self, Picture},
-    icons::{self, ICON},
+    icons::{self, ICON, ITEM_NAMES},
     save,
     world::Block,
 };
@@ -16,7 +16,7 @@ use std::path::Path;
 
 pub struct Textures {
     pub atlas: Image,
-    /// Item pictures, indexed by block number.
+    /// Blocks, indexed by block number, then the pictures in `icons`.
     pub icons: Vec<Image>,
     /// Which blocks have holes in their textures, indexed by block number.
     pub see_through: [bool; Block::COUNT],
@@ -43,20 +43,41 @@ fn read(path: &Path) -> Result<Picture, String> {
     })
 }
 
+/// A small picture for the screen, made from `ICON` x `ICON` pixels.
+fn icon_image(pixels: Vec<u8>) -> Image {
+    let mut icon = Image::new(
+        Extent3d {
+            width: ICON as u32,
+            height: ICON as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    icon.sampler = ImageSampler::nearest();
+    icon
+}
+
 /// Reads all textures. A bad file is replaced by pink and black squares.
 pub fn load() -> Textures {
     let folder = save::data_dir().join("textures");
     let mut problems = Vec::new();
-    let pictures: Vec<Picture> = atlas::NAMES
-        .iter()
-        .map(|name| {
-            let file = format!("{name}.png");
-            read(&folder.join(&file)).unwrap_or_else(|error| {
-                problems.push(format!("{file}: {error}"));
-                Picture::missing()
+    let mut read_all = |names: &[&str]| -> Vec<Picture> {
+        names
+            .iter()
+            .map(|name| {
+                let file = format!("{name}.png");
+                read(&folder.join(&file)).unwrap_or_else(|error| {
+                    problems.push(format!("{file}: {error}"));
+                    Picture::missing()
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
+    let pictures = read_all(&atlas::NAMES);
+    let items = read_all(&ITEM_NAMES);
 
     let see_through = Block::see_through(
         &pictures
@@ -65,24 +86,19 @@ pub fn load() -> Textures {
             .collect::<Vec<_>>(),
     );
 
-    let icons = (0..Block::COUNT)
+    let mut icons: Vec<Image> = (0..Block::COUNT)
         .map(|id| {
             let block = Block::from_id(id as u8).unwrap_or(Block::Air);
-            let mut icon = Image::new(
-                Extent3d {
-                    width: ICON as u32,
-                    height: ICON as u32,
-                    depth_or_array_layers: 1,
-                },
-                TextureDimension::D2,
-                icons::draw(block, &pictures),
-                TextureFormat::Rgba8UnormSrgb,
-                RenderAssetUsages::default(),
-            );
-            icon.sampler = ImageSampler::nearest();
-            icon
+            icon_image(icons::draw(block, &pictures))
         })
         .collect();
+    let flat: Vec<Vec<u8>> = items.iter().map(icons::flat).collect();
+    // The full and the empty heart make the half heart.
+    let half = icons::halves(
+        &flat[icons::HEART - Block::COUNT],
+        &flat[icons::EMPTY_HEART - Block::COUNT],
+    );
+    icons.extend(flat.into_iter().chain([half]).map(icon_image));
 
     let data = atlas::build(&pictures);
     let full_size = data[..atlas::WIDTH * atlas::HEIGHT * 4].to_vec();

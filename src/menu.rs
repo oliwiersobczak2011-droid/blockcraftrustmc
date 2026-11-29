@@ -65,6 +65,9 @@ pub enum Action {
     NextTerrain,
     NextSurface,
     NextTrees,
+    NextMode,
+    ToggleWater,
+    Respawn,
     FlatHeight(i32),
     Create,
     Resume,
@@ -86,6 +89,7 @@ fn show_worlds(menu: &mut Menu, screen: &mut Screen) {
 
 /// Saves and shows the pause menu.
 fn pause(session: &mut Session, menu: &mut Menu, screen: &mut Screen) {
+    session.game.let_go();
     let result = session.save();
     menu.save_failed = result.is_err();
     menu.message = match result {
@@ -112,7 +116,12 @@ pub fn keys(
                 pause(&mut session, &mut menu, &mut screen);
             }
         }
-        Screen::Playing if inventory => *screen = Screen::Inventory,
+        Screen::Playing if inventory => {
+            if let Some(mut session) = session {
+                session.game.let_go();
+                *screen = Screen::Inventory;
+            }
+        }
         Screen::Inventory if escape || inventory || !window.focused => {
             if let Some(mut session) = session {
                 session.game.inventory.stow();
@@ -253,6 +262,15 @@ pub fn clicks(
         Action::NextTerrain => menu.options.terrain = menu.options.terrain.next(),
         Action::NextSurface => menu.options.surface = menu.options.surface.next(),
         Action::NextTrees => menu.options.trees = menu.options.trees.next(),
+        Action::NextMode => menu.options.mode = menu.options.mode.next(),
+        Action::ToggleWater => menu.options.water = !menu.options.water,
+        Action::Respawn => {
+            if let Some(session) = session.as_mut() {
+                session.game.respawn();
+                menu.message.clear();
+                *screen = Screen::Playing;
+            }
+        }
         Action::FlatHeight(step) => {
             let height = menu.options.flat_height + step;
             menu.options.flat_height = height.clamp(FLAT_HEIGHTS.0, FLAT_HEIGHTS.1);
@@ -379,10 +397,10 @@ pub fn draw(
     }
 
     // The pause menus are see-through so the world stays visible behind them.
-    let background = if matches!(*screen, Screen::Paused | Screen::PauseSettings) {
-        Color::srgba(0.0, 0.0, 0.0, 0.6)
-    } else {
-        Color::srgb(0.16, 0.12, 0.09)
+    let background = match *screen {
+        Screen::Paused | Screen::PauseSettings => Color::srgba(0.0, 0.0, 0.0, 0.6),
+        Screen::Dead => Color::srgba(0.35, 0.0, 0.0, 0.6),
+        _ => Color::srgb(0.16, 0.12, 0.09),
     };
     commands
         .spawn((
@@ -419,6 +437,8 @@ pub fn draw(
                 button(root, &name, 460.0, Action::TypeName);
                 button(root, &seed, 460.0, Action::TypeSeed);
                 let options = menu.options;
+                let mode = format!("Mode: {:?}", options.mode);
+                button(root, &mode, 460.0, Action::NextMode);
                 // The names of the choices are the same as in the code.
                 let terrain = format!("Terrain: {:?}", options.terrain);
                 let surface = format!("Surface: {:?}", options.surface);
@@ -426,6 +446,8 @@ pub fn draw(
                 button(root, &terrain, 460.0, Action::NextTerrain);
                 button(root, &surface, 460.0, Action::NextSurface);
                 button(root, &trees, 460.0, Action::NextTrees);
+                let water = format!("Water: {}", if options.water { "ON" } else { "OFF" });
+                button(root, &water, 460.0, Action::ToggleWater);
                 if options.terrain == Terrain::Flat {
                     let height = format!("Ground height: {}", options.flat_height);
                     number_row(root, &height, Action::FlatHeight(-1), Action::FlatHeight(1));
@@ -451,6 +473,21 @@ pub fn draw(
             }
             Screen::Settings | Screen::PauseSettings => {
                 settings_list(root, &menu, options.0);
+            }
+            Screen::Dead => {
+                root.spawn(text("You died", 48.0));
+                root.spawn(text("You keep your items.", 18.0));
+                button(root, "Respawn", 320.0, Action::Respawn);
+                button(root, "Save and go to menu", 320.0, Action::SaveAndMenu);
+                if menu.save_failed {
+                    root.spawn(text(&menu.message, 18.0));
+                    button(
+                        root,
+                        "Leave without saving",
+                        320.0,
+                        Action::LeaveWithoutSaving,
+                    );
+                }
             }
             Screen::Playing | Screen::Inventory => {}
         });
@@ -497,7 +534,7 @@ fn settings_list(root: &mut ChildSpawnerCommands, menu: &Menu, settings: Setting
         ("Shadows", settings.shadows, Change::Shadows),
         ("Night", settings.night, Change::Night),
         (
-            "Infinite blocks",
+            "Infinite blocks (creative)",
             settings.infinite_blocks,
             Change::InfiniteBlocks,
         ),

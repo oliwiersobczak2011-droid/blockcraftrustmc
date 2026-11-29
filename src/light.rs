@@ -30,6 +30,8 @@ fn index(x: i32, y: i32, z: i32) -> usize {
 fn cost(block: Block) -> Option<u8> {
     match block {
         Block::Leaves => Some(2),
+        // Deep water gets dark.
+        _ if block.is_water() => Some(2),
         _ if block.blocks_light() => None,
         _ => Some(1),
     }

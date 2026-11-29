@@ -4,15 +4,20 @@
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod atlas;
+mod creatures;
+mod game;
 mod hud;
 mod icons;
 mod inventory;
 mod light;
 mod menu;
 mod mesh;
+mod mobs;
 mod save;
 mod settings;
+mod survival;
 mod textures;
+mod water;
 mod world;
 
 use bevy::{
@@ -25,9 +30,10 @@ use bevy::{
     time::Real,
     window::{MonitorSelection, PresentMode, PrimaryWindow, WindowMode},
 };
+use game::{Game, Input};
+use inventory::Item;
 use light::Light;
-use mesh::Style;
-use save::Game;
+use mesh::{MeshData, Style};
 use settings::Settings;
 use std::{collections::HashMap, path::PathBuf};
 use world::{Block, CHUNK, EYE_HEIGHT, Player, SIZE_X, SIZE_Z, World as VoxelWorld};
@@ -36,7 +42,8 @@ const AUTOSAVE_SECONDS: f32 = 60.0;
 const WALK_SPEED: f32 = 4.5;
 const SPRINT_SPEED: f32 = 7.5;
 const MOUSE_SENSITIVITY: f32 = 0.0025;
-const REACH: f32 = 6.0;
+/// A long frame is cut to this, so nothing tunnels through blocks on lag.
+const LONGEST_STEP: f32 = 0.05;
 
 /// Which part of the game is on screen.
 #[derive(Resource, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,6 +59,8 @@ enum Screen {
     Settings,
     /// Settings opened from the pause menu.
     PauseSettings,
+    /// The player ran out of health.
+    Dead,
 }
 
 /// The player's settings.
@@ -105,17 +114,33 @@ struct InfoPanel;
 #[derive(Component)]
 struct Hud;
 
+/// Marks the colour laid over the view under water and after damage.
+#[derive(Component)]
+struct ScreenTint;
+
+/// Marks the bar under the crosshair that shows breaking and eating.
+#[derive(Component)]
+struct ProgressBar;
+
+/// Marks the growing part of that bar.
+#[derive(Component)]
+struct ProgressFill;
+
 #[derive(Resource)]
 struct Chunks {
+    /// The texture atlas of the open world.
+    atlas: Option<Handle<Image>>,
     material: Handle<StandardMaterial>,
+    water_material: Handle<StandardMaterial>,
     style: Style,
     entities: HashMap<(i32, i32), Entity>,
+    water: HashMap<(i32, i32), Entity>,
 }
 
 impl Chunks {
     /// Removes the whole drawn world.
     fn clear(&mut self, commands: &mut Commands) {
-        for (_, entity) in self.entities.drain() {
+        for (_, entity) in self.entities.drain().chain(self.water.drain()) {
             commands.entity(entity).despawn();
         }
     }
@@ -147,13 +172,14 @@ fn main() {
         .insert_resource(menu::Menu::with_message(notice))
         .insert_resource(Options(Settings::load(&settings_path())))
         .init_resource::<hud::Icons>()
+        .init_resource::<creatures::Creatures>()
         .add_systems(Startup, setup)
         // Menu systems come after gameplay, so a click on a menu button never
         // also breaks a block.
         .add_systems(
             Update,
             (
-                (look, movement, edit_blocks, select_block, autosave)
+                (look, movement, interact, select_block, autosave)
                     .chain()
                     .run_if(playing),
                 update_hud.run_if(resource_exists::<Session>),
@@ -166,6 +192,8 @@ fn main() {
                 hud::inventory_input.run_if(in_inventory),
                 hud::draw_items,
                 hud::follow_mouse,
+                overlays,
+                creatures::draw,
             )
                 .chain(),
         )
@@ -188,14 +216,61 @@ fn setup(
 ) {
     commands.insert_resource(Chunks {
         // Replaced when a world is opened.
+        atlas: None,
         material: materials.add(StandardMaterial::default()),
+        water_material: materials.add(StandardMaterial::default()),
         style: Style {
             see_through: [false; Block::COUNT],
             shadows: options.0.shadows,
             night: options.0.night,
         },
         entities: HashMap::new(),
+        water: HashMap::new(),
     });
+
+    // Colour over the view, behind all other screen items.
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+        BackgroundColor(Color::NONE),
+        Visibility::Hidden,
+        GlobalZIndex(-1),
+        ScreenTint,
+    ));
+
+    // Progress of breaking and eating
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(50.0),
+                top: Val::Percent(50.0),
+                width: Val::Px(80.0),
+                height: Val::Px(8.0),
+                margin: UiRect {
+                    left: Val::Px(-40.0),
+                    top: Val::Px(14.0),
+                    ..default()
+                },
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.6)),
+            Visibility::Hidden,
+            ProgressBar,
+        ))
+        .with_child((
+            Node {
+                width: Val::Percent(0.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            BackgroundColor(Color::WHITE),
+            ProgressFill,
+        ));
 
     commands.spawn((
         Camera3d::default(),
@@ -276,8 +351,18 @@ fn open_world(
         .into_iter()
         .map(|icon| images.add(icon))
         .collect();
+    let atlas = images.add(loaded.atlas);
+    chunks.atlas = Some(atlas.clone());
+    chunks.water_material = materials.add(StandardMaterial {
+        base_color_texture: Some(atlas.clone()),
+        unlit: true,
+        alpha_mode: AlphaMode::Blend,
+        // The surface is also seen from below.
+        cull_mode: None,
+        ..default()
+    });
     chunks.material = materials.add(StandardMaterial {
-        base_color_texture: Some(images.add(loaded.atlas)),
+        base_color_texture: Some(atlas.clone()),
         // Unlit: block shading is baked into the vertex colours.
         unlit: true,
         // Cutting out holes costs some speed, so only do it when needed.
@@ -357,7 +442,7 @@ fn apply_settings(
     }
     let in_world = matches!(
         *screen,
-        Screen::Playing | Screen::Inventory | Screen::Paused | Screen::PauseSettings
+        Screen::Playing | Screen::Inventory | Screen::Paused | Screen::PauseSettings | Screen::Dead
     );
     for (mut visibility, info_panel) in &mut game_ui {
         *visibility = if in_world && (settings.info_panel || !info_panel) {
@@ -389,7 +474,20 @@ fn save_on_exit(mut exits: MessageReader<AppExit>, session: Option<ResMut<Sessio
     }
 }
 
-/// Replaces the drawn mesh of one chunk.
+/// Gives Bevy the triangles made by `mesh`.
+fn to_mesh(data: MeshData) -> Mesh {
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, data.positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, data.normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, data.colors)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, data.uvs)
+    .with_inserted_indices(Indices::U32(data.indices))
+}
+
+/// Replaces the drawn meshes of one chunk: its blocks and its water.
 fn rebuild_chunk(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -399,30 +497,69 @@ fn rebuild_chunk(
     cx: i32,
     cz: i32,
 ) {
-    if let Some(old) = chunks.entities.remove(&(cx, cz)) {
-        commands.entity(old).despawn();
+    let key = (cx, cz);
+    for old in [chunks.entities.remove(&key), chunks.water.remove(&key)] {
+        if let Some(old) = old {
+            commands.entity(old).despawn();
+        }
     }
-    let data = mesh::chunk_mesh(voxels, light, cx, cz, &chunks.style);
-    if data.indices.is_empty() {
+    let blocks = mesh::chunk_mesh(voxels, light, cx, cz, &chunks.style);
+    if !blocks.indices.is_empty() {
+        let entity = commands
+            .spawn((
+                Mesh3d(meshes.add(to_mesh(blocks))),
+                MeshMaterial3d(chunks.material.clone()),
+                Transform::default(),
+            ))
+            .id();
+        chunks.entities.insert(key, entity);
+    }
+    let water = mesh::water_mesh(voxels, light, cx, cz, &chunks.style);
+    if !water.indices.is_empty() {
+        let entity = commands
+            .spawn((
+                Mesh3d(meshes.add(to_mesh(water))),
+                MeshMaterial3d(chunks.water_material.clone()),
+                Transform::from_translation(Vec3::from_array(mesh::water_center(cx, cz))),
+            ))
+            .id();
+        chunks.water.insert(key, entity);
+    }
+}
+
+/// Updates the light after blocks changed, and redraws what looks different.
+fn redraw(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    chunks: &mut Chunks,
+    session: &mut Session,
+    cells: &[[i32; 3]],
+) {
+    if cells.is_empty() {
         return;
     }
-    let shape = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::default(),
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, data.positions)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, data.normals)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, data.colors)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, data.uvs)
-    .with_inserted_indices(Indices::U32(data.indices));
-    let entity = commands
-        .spawn((
-            Mesh3d(meshes.add(shape)),
-            MeshMaterial3d(chunks.material.clone()),
-            Transform::default(),
-        ))
-        .id();
-    chunks.entities.insert((cx, cz), entity);
+    // The chunks around the changed blocks and wherever the light changed.
+    let light = Light::compute(&session.game.world);
+    let mut dirty = session.light.changed_chunks(&light);
+    for &[x, _, z] in cells {
+        for key in mesh::chunks_to_rebuild(x, z) {
+            if !dirty.contains(&key) {
+                dirty.push(key);
+            }
+        }
+    }
+    session.light = light;
+    for (cx, cz) in dirty {
+        rebuild_chunk(
+            commands,
+            meshes,
+            chunks,
+            &session.game.world,
+            &session.light,
+            cx,
+            cz,
+        );
+    }
 }
 
 fn look(motion: Res<AccumulatedMouseMotion>, options: Res<Options>, mut session: ResMut<Session>) {
@@ -432,10 +569,15 @@ fn look(motion: Res<AccumulatedMouseMotion>, options: Res<Options>, mut session:
     game.pitch = (game.pitch - motion.delta.y * sensitivity).clamp(-1.55, 1.55);
 }
 
+/// Moves the player, the animals and the water.
 fn movement(
+    mut commands: Commands,
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    mut screen: ResMut<Screen>,
     mut session: ResMut<Session>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut chunks: ResMut<Chunks>,
     mut camera: Single<&mut Transform, With<Camera3d>>,
 ) {
     let axis = |plus: KeyCode, minus: KeyCode| {
@@ -454,24 +596,31 @@ fn movement(
         .normalize_or_zero()
         * speed;
 
-    if keys.just_pressed(KeyCode::KeyR) {
+    // Returning to the start would be cheating in survival.
+    if keys.just_pressed(KeyCode::KeyR) && !game.survival() {
         game.player = Player::spawn(&game.world);
     }
-    // Capping the time step stops the player tunnelling through blocks on lag.
-    let dt = time.delta_secs().min(0.05);
-    game.player.update(
-        &game.world,
-        walk.to_array(),
-        keys.pressed(KeyCode::Space),
-        dt,
-    );
+    let dt = time.delta_secs().min(LONGEST_STEP);
+    let flowed = game.step(walk.to_array(), keys.pressed(KeyCode::Space), dt);
 
     camera.translation = Vec3::from_array(game.player.pos) + Vec3::Y * EYE_HEIGHT;
     camera.rotation = Quat::from_euler(EulerRot::YXZ, game.yaw, game.pitch, 0.0);
+    if game.dead() {
+        *screen = Screen::Dead;
+    }
+    redraw(
+        &mut commands,
+        &mut meshes,
+        &mut chunks,
+        &mut session,
+        &flowed,
+    );
 }
 
-fn edit_blocks(
+/// The mouse buttons: attacking, breaking, eating and placing.
+fn interact(
     mut commands: Commands,
+    time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
     camera: Single<&Transform, With<Camera3d>>,
     mut session: ResMut<Session>,
@@ -479,45 +628,83 @@ fn edit_blocks(
     mut chunks: ResMut<Chunks>,
     options: Res<Options>,
 ) {
-    let breaking = mouse.just_pressed(MouseButton::Left);
-    let placing = mouse.just_pressed(MouseButton::Right);
-    if !breaking && !placing {
-        return;
-    }
-    let origin = camera.translation.to_array();
-    let direction = camera.forward().to_array();
-    let game = &mut session.game;
-    let Some((hit, before)) = game.world.raycast(origin, direction, REACH) else {
-        return;
+    let input = Input {
+        break_pressed: mouse.just_pressed(MouseButton::Left),
+        break_held: mouse.pressed(MouseButton::Left),
+        use_pressed: mouse.just_pressed(MouseButton::Right),
+        use_held: mouse.pressed(MouseButton::Right),
+        infinite_blocks: options.0.infinite_blocks,
     };
-    let changed = if breaking {
-        game.break_block(hit).map(|top| [hit[0], top, hit[2]])
-    } else {
-        before.filter(|&cell| game.place_block(cell, options.0.infinite_blocks))
-    };
-    let Some([x, _, z]) = changed else {
-        return;
-    };
-
-    // Redraw the chunks around the block and wherever the light changed.
-    let light = Light::compute(&session.game.world);
-    let mut dirty = mesh::chunks_to_rebuild(x, z);
-    for key in session.light.changed_chunks(&light) {
-        if !dirty.contains(&key) {
-            dirty.push(key);
-        }
-    }
-    session.light = light;
-    for (cx, cz) in dirty {
-        rebuild_chunk(
+    let changed = session.game.act(
+        input,
+        camera.translation.to_array(),
+        camera.forward().to_array(),
+        time.delta_secs().min(LONGEST_STEP),
+    );
+    if let Some(cell) = changed {
+        redraw(
             &mut commands,
             &mut meshes,
             &mut chunks,
-            &session.game.world,
-            &session.light,
-            cx,
-            cz,
+            &mut session,
+            &[cell],
         );
+    }
+}
+
+/// Shows the progress bar and the blue or red colour over the view.
+fn overlays(
+    screen: Res<Screen>,
+    session: Option<Res<Session>>,
+    camera: Single<&Transform, With<Camera3d>>,
+    mut tints: Query<
+        (&mut Visibility, &mut BackgroundColor),
+        (With<ScreenTint>, Without<ProgressBar>),
+    >,
+    mut bars: Query<&mut Visibility, (With<ProgressBar>, Without<ScreenTint>)>,
+    mut fills: Query<&mut Node, With<ProgressFill>>,
+) {
+    let mut tint = None;
+    let mut progress = None;
+    if let Some(session) = session {
+        let game = &session.game;
+        if game.vitals.flash > 0.0 && *screen == Screen::Playing {
+            tint = Some(Color::srgba(0.8, 0.0, 0.0, 0.3));
+        } else if game.world.water_at(camera.translation.to_array()) {
+            tint = Some(Color::srgba(0.03, 0.16, 0.45, 0.5));
+        }
+        if *screen == Screen::Playing {
+            progress = game.progress();
+        }
+    }
+    let shown = |on: bool| {
+        if on {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        }
+    };
+    for (mut visibility, mut color) in &mut tints {
+        let wanted = shown(tint.is_some());
+        if *visibility != wanted {
+            *visibility = wanted;
+        }
+        if let Some(tint) = tint {
+            if color.0 != tint {
+                color.0 = tint;
+            }
+        }
+    }
+    for mut visibility in &mut bars {
+        let wanted = shown(progress.is_some());
+        if *visibility != wanted {
+            *visibility = wanted;
+        }
+    }
+    if let Some(done) = progress {
+        for mut node in &mut fills {
+            node.width = Val::Percent(done.clamp(0.0, 1.0) * 100.0);
+        }
     }
 }
 
@@ -565,16 +752,15 @@ fn update_hud(
     let [x, y, z] = game.player.pos;
     let [bx, by, bz] = game.player.pos.map(|v| v.floor() as i32);
     let mut info = format!(
-        "FPS: {:.0}\nXYZ: {x:.2} / {y:.2} / {z:.2}\nBlock: {bx} {by} {bz}\nChunk: {} {}\nFacing: {}\nHolding: {}\nWorld: {} (seed {})",
+        "FPS: {:.0}\nXYZ: {x:.2} / {y:.2} / {z:.2}\nBlock: {bx} {by} {bz}\nChunk: {} {}\nFacing: {}\nHolding: {}\nWorld: {} (seed {})\nMode: {:?}",
         counter.fps,
         bx.div_euclid(CHUNK),
         bz.div_euclid(CHUNK),
         world::heading(game.yaw),
-        game.inventory
-            .selected_block()
-            .map_or("nothing", Block::name),
+        game.inventory.selected_item().map_or("nothing", Item::name),
         session.name,
         game.seed,
+        game.mode,
     );
     for problem in &session.texture_problems {
         info.push_str("\nTexture problem: ");

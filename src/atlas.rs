@@ -2,7 +2,7 @@
 //! No Bevy here.
 
 /// Names of the PNG files. The order gives each texture its tile number.
-pub const NAMES: [&str; 10] = [
+pub const NAMES: [&str; 15] = [
     "grass_top",
     "grass_side",
     "dirt",
@@ -13,6 +13,11 @@ pub const NAMES: [&str; 10] = [
     "sand",
     "torch",
     "glowstone",
+    "water",
+    "pig",
+    "pig_face",
+    "cow",
+    "cow_face",
 ];
 
 pub const MIN_SIZE: u32 = 4;

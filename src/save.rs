@@ -1,8 +1,11 @@
 //! Saved worlds: the file format and the saves folder. No Bevy here.
 
 use crate::{
+    game::Game,
     inventory::{Inventory, STACK, Stack},
-    world::{Block, Player, World, WorldOptions},
+    mobs::Herd,
+    survival::{MAX_AIR, MAX_HEALTH},
+    world::{Block, Mode, Player, World, WorldOptions},
 };
 use std::{
     fs, io,
@@ -11,21 +14,13 @@ use std::{
 };
 
 /// First bytes of every save file. Change it if the format changes.
-const MAGIC: &[u8; 4] = b"BCW2";
+const MAGIC: &[u8; 4] = b"BCW3";
+/// Version 0.5 to 0.7: no mode, health or animals.
+const SECOND_MAGIC: &[u8; 4] = b"BCW2";
 /// Version 0.4 and older: no inventory, only the selected block.
-const OLD_MAGIC: &[u8; 4] = b"BCW1";
+const FIRST_MAGIC: &[u8; 4] = b"BCW1";
 const EXTENSION: &str = "bcw";
 pub const MAX_NAME: usize = 24;
-
-/// Everything that is stored for one world.
-pub struct Game {
-    pub seed: u32,
-    pub world: World,
-    pub player: Player,
-    pub yaw: f32,
-    pub pitch: f32,
-    pub inventory: Inventory,
-}
 
 /// Takes the next `N` bytes off the front of `bytes`.
 fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
@@ -38,60 +33,6 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
 }
 
 impl Game {
-    pub fn new(seed: u32, options: WorldOptions) -> Self {
-        let world = World::generate(seed, options);
-        let player = Player::spawn(&world);
-        Game {
-            seed,
-            world,
-            player,
-            yaw: 0.0,
-            pitch: 0.0,
-            inventory: Inventory::starter(),
-        }
-    }
-
-    /// Breaks a block and collects it, along with a torch standing on it.
-    /// Returns the height of the highest cell that changed.
-    pub fn break_block(&mut self, [x, y, z]: [i32; 3]) -> Option<i32> {
-        let block = self.world.get(x, y, z);
-        if block == Block::Air {
-            return None;
-        }
-        self.world.set(x, y, z, Block::Air);
-        self.inventory.add(block);
-        if block.solid() && self.world.get(x, y + 1, z) == Block::Torch {
-            self.world.set(x, y + 1, z, Block::Air);
-            self.inventory.add(Block::Torch);
-            return Some(y + 1);
-        }
-        Some(y)
-    }
-
-    /// Places the selected block in an empty cell, if the rules allow it.
-    /// With `infinite` the stack does not get smaller.
-    pub fn place_block(&mut self, cell: [i32; 3], infinite: bool) -> bool {
-        let [x, y, z] = cell;
-        let Some(block) = self.inventory.selected_block() else {
-            return false;
-        };
-        let allowed = World::in_bounds(x, y, z)
-            && self.world.get(x, y, z) == Block::Air
-            && if block == Block::Torch {
-                // A torch needs a block to stand on.
-                y > 0 && self.world.get(x, y - 1, z).solid()
-            } else {
-                !self.player.overlaps(cell)
-            };
-        if allowed {
-            self.world.set(x, y, z, block);
-            if !infinite {
-                self.inventory.use_selected();
-            }
-        }
-        allowed
-    }
-
     fn encode(&self) -> Vec<u8> {
         let mut out = MAGIC.to_vec();
         out.extend(self.seed.to_le_bytes());
@@ -100,15 +41,25 @@ impl Game {
             out.extend(value.to_le_bytes());
         }
         self.inventory.write(&mut out);
+        out.push(match self.mode {
+            Mode::Survival => 0,
+            Mode::Creative => 1,
+        });
+        out.push(self.vitals.health);
+        out.extend(self.vitals.air.to_le_bytes());
+        self.herd.write(&mut out);
         self.world.write_runs(&mut out);
         out
     }
 
     /// Returns `None` if the data is damaged or is not a save file.
     fn decode(bytes: &[u8]) -> Option<Self> {
-        let (mut rest, old) = match bytes.strip_prefix(MAGIC) {
-            Some(rest) => (rest, false),
-            None => (bytes.strip_prefix(OLD_MAGIC)?, true),
+        let (magic, mut rest) = bytes.split_first_chunk::<4>()?;
+        let version = match magic {
+            MAGIC => 3,
+            SECOND_MAGIC => 2,
+            FIRST_MAGIC => 1,
+            _ => return None,
         };
         let seed = u32::from_le_bytes(take(&mut rest)?);
         let mut values = [0.0f32; 6];
@@ -119,14 +70,14 @@ impl Game {
             }
         }
         let [x, y, z, velocity_y, yaw, pitch] = values;
-        let inventory = if old {
+        let mut inventory = if version == 1 {
             // Give old worlds the starting blocks and keep the selected one.
             let [id] = take(&mut rest)?;
             let block = Block::from_id(id).filter(|&b| b != Block::Air)?;
             let mut inventory = Inventory::starter();
             let found = inventory.slots.iter().position(|&slot| {
                 slot == Some(Stack {
-                    block,
+                    item: block.into(),
                     count: STACK,
                 })
             });
@@ -135,18 +86,45 @@ impl Game {
         } else {
             Inventory::read(&take(&mut rest)?)?
         };
-        Some(Game {
-            seed,
-            world: World::from_runs(rest)?,
-            player: Player {
-                pos: [x, y, z],
-                velocity_y,
-                on_ground: false,
-            },
-            yaw,
-            pitch,
-            inventory,
-        })
+        // Worlds from before survival mode are creative worlds.
+        let mut mode = Mode::Creative;
+        let (mut health, mut air) = (MAX_HEALTH, MAX_AIR);
+        let mut herd = None;
+        if version == 3 {
+            mode = match take::<1>(&mut rest)? {
+                [0] => Mode::Survival,
+                [1] => Mode::Creative,
+                _ => return None,
+            };
+            [health] = take(&mut rest)?;
+            air = f32::from_le_bytes(take(&mut rest)?);
+            if health > MAX_HEALTH || !air.is_finite() {
+                return None;
+            }
+            herd = Some(Herd::read(&mut rest, seed)?);
+        } else {
+            inventory.offer_stack(Block::Water);
+        }
+        let world = World::from_runs(rest)?;
+        // Old worlds get their first animals now.
+        let herd = herd.unwrap_or_else(|| Herd::populate(&world, seed));
+        let mut game = Game::from_world(seed, mode, world);
+        game.player = Player {
+            pos: [x, y, z],
+            velocity_y,
+            on_ground: false,
+        };
+        game.yaw = yaw;
+        game.pitch = pitch;
+        game.inventory = inventory;
+        game.vitals.health = health;
+        game.vitals.air = air.clamp(0.0, MAX_AIR);
+        game.herd = herd;
+        // Saved on the death screen: start again.
+        if game.dead() {
+            game.respawn();
+        }
+        Some(game)
     }
 }
 
@@ -227,9 +205,11 @@ pub fn save(path: &Path, game: &Game) -> io::Result<()> {
         fs::create_dir_all(dir)?;
     }
     // Keep a copy of a world from an older version before replacing it.
-    let backup = path.with_extension("old");
-    if !backup.exists() && fs::read(path).is_ok_and(|bytes| bytes.starts_with(OLD_MAGIC)) {
-        fs::copy(path, backup)?;
+    for (magic, extension) in [(FIRST_MAGIC, "old"), (SECOND_MAGIC, "v2.old")] {
+        let backup = path.with_extension(extension);
+        if !backup.exists() && fs::read(path).is_ok_and(|bytes| bytes.starts_with(magic)) {
+            fs::copy(path, backup)?;
+        }
     }
     let temporary = path.with_extension("tmp");
     fs::write(&temporary, game.encode())?;
@@ -314,11 +294,18 @@ mod tests {
         dir
     }
 
+    fn creative() -> WorldOptions {
+        WorldOptions {
+            mode: Mode::Creative,
+            ..WorldOptions::default()
+        }
+    }
+
     #[test]
     fn changes_survive_saving_and_loading() {
         let dir = folder("roundtrip");
         let path = path_for(&dir, "Home");
-        let mut game = Game::new(42, WorldOptions::default());
+        let mut game = Game::new(42, creative());
         game.world.set(5, 40, 7, Block::Wood);
         game.player.pos = [12.5, 30.0, 99.25];
         game.yaw = 1.5;
@@ -334,6 +321,51 @@ mod tests {
         assert!(loaded.inventory == game.inventory);
         assert_eq!(loaded.world.get(5, 40, 7), Block::Wood);
         assert!(loaded.world == game.world);
+        assert_eq!(loaded.mode, Mode::Creative);
+        assert_eq!(loaded.herd.mobs.len(), game.herd.mobs.len());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn survival_health_and_animals_are_kept() {
+        let mut game = Game::new(9, WorldOptions::default());
+        game.vitals.damage(5);
+        game.vitals.air = 3.0;
+        game.herd.mobs.truncate(3);
+        let loaded = Game::decode(&game.encode()).unwrap();
+        assert_eq!(loaded.mode, Mode::Survival);
+        assert_eq!((loaded.vitals.health, loaded.vitals.air), (15, 3.0));
+        assert_eq!(loaded.herd.mobs.len(), 3);
+        assert_eq!(loaded.herd.mobs[2].pos, game.herd.mobs[2].pos);
+        // A world saved on the death screen opens alive.
+        game.vitals.damage(100);
+        game.player.pos = [1.0, 40.0, 1.0];
+        let revived = Game::decode(&game.encode()).unwrap();
+        assert_eq!(revived.vitals.health, MAX_HEALTH);
+        assert_ne!(revived.player.pos, game.player.pos);
+    }
+
+    #[test]
+    fn version_two_worlds_become_creative_worlds_with_animals_and_water() {
+        let dir = folder("second");
+        let path = path_for(&dir, "Second");
+        let mut game = Game::new(8, creative());
+        // The old layout had no water item.
+        game.inventory.slots[8] = None;
+        let mut bytes = SECOND_MAGIC.to_vec();
+        bytes.extend(&game.encode()[4..32 + Inventory::BYTES]);
+        game.world.write_runs(&mut bytes);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.mode, Mode::Creative);
+        assert!(loaded.world == game.world);
+        assert!(!loaded.herd.mobs.is_empty());
+        assert!(loaded.inventory == Inventory::starter());
+        save(&path, &loaded).unwrap();
+        assert!(load(&path).is_ok());
+        assert_eq!(fs::read(path.with_extension("v2.old")).unwrap(), bytes);
+        assert_eq!(list(&dir), ["Second"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -343,7 +375,7 @@ mod tests {
         let path = path_for(&dir, "Old");
         let game = Game::new(8, WorldOptions::default());
         // The old layout: header, seed, six numbers, selected block, blocks.
-        let mut bytes = OLD_MAGIC.to_vec();
+        let mut bytes = FIRST_MAGIC.to_vec();
         bytes.extend(&game.encode()[4..32]);
         bytes.push(Block::Wood as u8);
         game.world.write_runs(&mut bytes);
@@ -357,29 +389,6 @@ mod tests {
         assert_eq!(fs::read(path.with_extension("old")).unwrap(), bytes);
         assert_eq!(list(&dir), ["Old"]);
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn breaking_collects_and_placing_uses_up() {
-        let mut game = Game::new(3, WorldOptions::default());
-        game.world = World::empty();
-        game.inventory = Inventory::empty();
-        game.player.pos = [50.0, 20.0, 50.0];
-        game.world.set(5, 5, 5, Block::Stone);
-        game.world.set(5, 6, 5, Block::Torch);
-        assert_eq!(game.break_block([5, 5, 5]), Some(6));
-        assert_eq!(game.world.get(5, 6, 5), Block::Air);
-        assert_eq!(game.inventory.selected_block(), Some(Block::Stone));
-        assert!(game.place_block([8, 8, 8], true));
-        assert!(game.inventory.selected_block().is_some());
-        assert!(game.place_block([9, 8, 8], false));
-        assert_eq!(game.inventory.selected_block(), None);
-        assert!(!game.place_block([10, 8, 8], false));
-        // The torch is in the second slot and needs ground below it.
-        game.inventory.selected = 1;
-        assert!(!game.place_block([20, 8, 8], false));
-        assert!(game.place_block([8, 9, 8], false));
-        assert_eq!(game.world.get(8, 9, 8), Block::Torch);
     }
 
     #[test]

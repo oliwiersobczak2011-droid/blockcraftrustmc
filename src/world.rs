@@ -17,11 +17,29 @@ pub enum Block {
     Sand,
     Torch,
     Glowstone,
+    /// A water source. It stays until a block is put in its place.
+    Water,
+    // Flowing water, further and further from its source.
+    Water1,
+    Water2,
+    Water3,
+    Water4,
+    Water5,
+    Water6,
+    Water7,
+}
+
+/// Height of a water source's surface inside its block.
+const WATER_TOP: f32 = 0.875;
+
+/// How high the water stands for a level from 0 (source) to 7.
+pub fn water_height(level: u8) -> f32 {
+    WATER_TOP * f32::from(8 - level.min(7)) / 8.0
 }
 
 impl Block {
     /// All blocks, in the order of their numbers in save files.
-    const ALL: [Block; 9] = [
+    const ALL: [Block; 17] = [
         Block::Air,
         Block::Grass,
         Block::Dirt,
@@ -31,6 +49,14 @@ impl Block {
         Block::Sand,
         Block::Torch,
         Block::Glowstone,
+        Block::Water,
+        Block::Water1,
+        Block::Water2,
+        Block::Water3,
+        Block::Water4,
+        Block::Water5,
+        Block::Water6,
+        Block::Water7,
     ];
 
     pub fn from_id(id: u8) -> Option<Block> {
@@ -38,6 +64,20 @@ impl Block {
     }
 
     pub const COUNT: usize = Self::ALL.len();
+
+    /// 0 for a water source, 1 to 7 for flowing water.
+    pub fn water_level(self) -> Option<u8> {
+        (self as u8).checked_sub(Block::Water as u8)
+    }
+
+    pub fn is_water(self) -> bool {
+        self.water_level().is_some()
+    }
+
+    /// The water block for a level from 0 to 7.
+    pub fn water(level: u8) -> Block {
+        Self::ALL[Block::Water as usize + usize::from(level.min(7))]
+    }
 
     /// Tile number (see `atlas::NAMES`) for the face looking up (1),
     /// down (-1) or sideways (0).
@@ -54,6 +94,8 @@ impl Block {
             (Block::Torch, _) => 8,
             (Block::Glowstone, _) => 9,
             (Block::Air, _) => 0,
+            // The water blocks.
+            _ => 10,
         }
     }
 
@@ -65,12 +107,12 @@ impl Block {
 
     /// Can the player stand on it and bump into it?
     pub fn solid(self) -> bool {
-        !matches!(self, Block::Air | Block::Torch)
+        !matches!(self, Block::Air | Block::Torch) && !self.is_water()
     }
 
     /// Does light stop at this block?
     pub fn blocks_light(self) -> bool {
-        !matches!(self, Block::Air | Block::Torch | Block::Leaves)
+        !matches!(self, Block::Air | Block::Torch | Block::Leaves) && !self.is_water()
     }
 
     /// Light level the block gives off.
@@ -93,6 +135,7 @@ impl Block {
             Block::Sand => "Sand",
             Block::Torch => "Torch",
             Block::Glowstone => "Glowstone",
+            _ => "Water",
         }
     }
 }
@@ -129,6 +172,25 @@ pub enum Trees {
     Many,
 }
 
+/// How a world is played.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Mode {
+    /// Health, timed block breaking and only what you collect.
+    #[default]
+    Survival,
+    /// Starting blocks, instant breaking and no harm.
+    Creative,
+}
+
+impl Mode {
+    pub fn next(self) -> Self {
+        match self {
+            Mode::Survival => Mode::Creative,
+            Mode::Creative => Mode::Survival,
+        }
+    }
+}
+
 /// Ground height of a flat world.
 pub const FLAT_HEIGHTS: (i32, i32) = (1, 30);
 
@@ -140,6 +202,9 @@ pub struct WorldOptions {
     pub trees: Trees,
     /// Only used by flat worlds.
     pub flat_height: i32,
+    /// Seas and lakes, or ponds in a flat world.
+    pub water: bool,
+    pub mode: Mode,
 }
 
 impl Default for WorldOptions {
@@ -149,6 +214,8 @@ impl Default for WorldOptions {
             surface: Surface::default(),
             trees: Trees::default(),
             flat_height: 8,
+            water: true,
+            mode: Mode::default(),
         }
     }
 }
@@ -238,6 +305,22 @@ impl World {
                     Terrain::Mountains => (6.0 + hills.powf(1.7) * 28.0 + bumps * 4.0) as i32,
                     Terrain::Flat => options.flat_height.clamp(FLAT_HEIGHTS.0, FLAT_HEIGHTS.1),
                 };
+                // Everything up to this height that is not ground is water.
+                let (height, water_top) = if !options.water {
+                    (height, 0)
+                } else {
+                    match options.terrain {
+                        Terrain::Normal => (height, 14),
+                        Terrain::Mountains => (height, 13),
+                        Terrain::Flat => {
+                            // Ponds: hollows up to three blocks deep.
+                            let pond = noise(fx / 14.0, fz / 14.0, seed ^ 2);
+                            let depth = (((0.3 - pond) * 20.0).ceil() as i32).clamp(0, 3);
+                            let depth = depth.min(height);
+                            (height - depth, if depth > 0 { height } else { 0 })
+                        }
+                    }
+                };
                 let surface = match options.surface {
                     // A flat world is not "low", whatever its height.
                     Surface::Natural if options.terrain != Terrain::Flat && height < 15 => {
@@ -252,9 +335,14 @@ impl World {
                         Surface::Sand => Block::Sand,
                         Surface::Stone => Block::Stone,
                         _ if y < height => Block::Dirt,
+                        // Grass does not grow under water.
+                        _ if height < water_top => Block::Dirt,
                         _ => Block::Grass,
                     };
                     world.set(x, y, z, block);
+                }
+                for y in height + 1..=water_top {
+                    world.set(x, y, z, Block::Water);
                 }
             }
         }
@@ -273,8 +361,9 @@ impl World {
                     .unwrap_or(0);
                 // Natural worlds grow trees on grass only. A chosen surface
                 // gets them wherever it is.
-                let fertile =
-                    options.surface != Surface::Natural || world.get(x, ground, z) == Block::Grass;
+                let soil = world.get(x, ground, z);
+                let fertile = !soil.is_water()
+                    && (options.surface != Surface::Natural || soil == Block::Grass);
                 if fertile && world.get(x, ground + 1, z) != Block::Wood {
                     world.plant_tree(x, ground + 1, z);
                 }
@@ -365,15 +454,31 @@ impl World {
         self.get(x, y, z).solid()
     }
 
+    /// Is this exact point under water?
+    pub fn water_at(&self, point: [f32; 3]) -> bool {
+        let [x, y, z] = point.map(|v| v.floor() as i32);
+        let Some(level) = self.get(x, y, z).water_level() else {
+            return false;
+        };
+        let height = if self.get(x, y + 1, z).is_water() {
+            1.0
+        } else {
+            water_height(level)
+        };
+        point[1] - y as f32 <= height
+    }
+
     /// The first block hit by a ray and the empty cell just before it (where a
-    /// new block would be placed).
+    /// new block would be placed). Water does not stop the ray.
     pub fn raycast(
         &self,
         origin: [f32; 3],
         dir: [f32; 3],
         reach: f32,
     ) -> Option<([i32; 3], Option<[i32; 3]>)> {
-        self.trace(origin, dir, reach, |block| block != Block::Air)
+        self.trace(origin, dir, reach, |block| {
+            block != Block::Air && !block.is_water()
+        })
     }
 
     /// Follows a ray cell by cell until `stop` accepts a block.
@@ -421,9 +526,75 @@ impl World {
 pub const HALF_WIDTH: f32 = 0.3;
 pub const HEIGHT: f32 = 1.8;
 pub const EYE_HEIGHT: f32 = 1.62;
-const GRAVITY: f32 = 28.0;
+pub const GRAVITY: f32 = 28.0;
 const JUMP_SPEED: f32 = 8.5;
-const SKIN: f32 = 0.001;
+/// Swimming: upward and sinking speed, and the push over a bank.
+const SWIM_UP: f32 = 3.5;
+const SINK: f32 = -2.5;
+const CLIMB_OUT: f32 = 6.5;
+const WATER_WALK: f32 = 0.55;
+pub const SKIN: f32 = 0.001;
+
+/// Does a box standing at `pos` (the middle of its bottom) touch a wall?
+pub fn collides(world: &World, [px, py, pz]: [f32; 3], half: f32, height: f32) -> bool {
+    let range = |lo: f32, hi: f32| lo.floor() as i32..=hi.floor() as i32;
+    range(px - half, px + half).any(|x| {
+        range(py, py + height)
+            .any(|y| range(pz - half, pz + half).any(|z| world.blocks_movement(x, y, z)))
+    })
+}
+
+/// Moves a box along one axis and stops flush against any block in the way.
+/// Returns true if something was in the way.
+pub fn move_box(
+    world: &World,
+    pos: &mut [f32; 3],
+    half: f32,
+    height: f32,
+    axis: usize,
+    distance: f32,
+) -> bool {
+    pos[axis] += distance;
+    if !collides(world, *pos, half, height) {
+        return false;
+    }
+    let (low, high) = if axis == 1 {
+        (0.0, height)
+    } else {
+        (-half, half)
+    };
+    pos[axis] = if distance > 0.0 {
+        (pos[axis] + high).floor() - high - SKIN
+    } else {
+        (pos[axis] + low).floor() + 1.0 - low + SKIN
+    };
+    true
+}
+
+/// Is there something to stand on just below the box? At very high FPS one
+/// frame of gravity is too small to reach the floor, so a collision alone is
+/// not reliable.
+pub fn has_floor(world: &World, pos: [f32; 3], half: f32, height: f32) -> bool {
+    collides(world, [pos[0], pos[1] - SKIN * 2.0, pos[2]], half, height)
+}
+
+/// How far along a ray it enters a box, if it does.
+pub fn ray_box(origin: [f32; 3], dir: [f32; 3], min: [f32; 3], max: [f32; 3]) -> Option<f32> {
+    let (mut near, mut far) = (0.0f32, f32::INFINITY);
+    for a in 0..3 {
+        if dir[a] == 0.0 {
+            if origin[a] < min[a] || origin[a] > max[a] {
+                return None;
+            }
+            continue;
+        }
+        let first = (min[a] - origin[a]) / dir[a];
+        let second = (max[a] - origin[a]) / dir[a];
+        near = near.max(first.min(second));
+        far = far.min(first.max(second));
+    }
+    (near <= far).then_some(near)
+}
 
 /// `pos` is the point between the player's feet.
 pub struct Player {
@@ -433,8 +604,22 @@ pub struct Player {
 }
 
 impl Player {
+    /// Stands on the dry column nearest the middle of the world.
     pub fn spawn(world: &World) -> Self {
-        let (x, z) = (SIZE_X / 2, SIZE_Z / 2);
+        let (middle_x, middle_z) = (SIZE_X / 2, SIZE_Z / 2);
+        let dry = |&(x, z): &(i32, i32)| {
+            World::in_bounds(x, 0, z) && !world.get(x, world.surface(x, z), z).is_water()
+        };
+        let (x, z) = (0..SIZE_X / 2)
+            .flat_map(|ring| {
+                (-ring..=ring).flat_map(move |dx| {
+                    (-ring..=ring)
+                        .filter(move |dz| dx.abs().max(dz.abs()) == ring)
+                        .map(move |dz| (middle_x + dx, middle_z + dz))
+                })
+            })
+            .find(dry)
+            .unwrap_or((middle_x, middle_z));
         Player {
             pos: [
                 x as f32 + 0.5,
@@ -461,59 +646,42 @@ impl Player {
         (0..3).all(|a| max[a] > cell[a] as f32 && min[a] < cell[a] as f32 + 1.0)
     }
 
-    fn collides(&self, world: &World) -> bool {
-        let range = |lo: f32, hi: f32| lo.floor() as i32..=hi.floor() as i32;
-        let [px, py, pz] = self.pos;
-        range(px - HALF_WIDTH, px + HALF_WIDTH).any(|x| {
-            range(py, py + HEIGHT).any(|y| {
-                range(pz - HALF_WIDTH, pz + HALF_WIDTH).any(|z| world.blocks_movement(x, y, z))
-            })
-        })
-    }
-
-    /// Moves along one axis and stops flush against any block in the way.
-    fn move_axis(&mut self, world: &World, axis: usize, distance: f32) -> bool {
-        self.pos[axis] += distance;
-        if !self.collides(world) {
-            return false;
-        }
-        let (low, high) = if axis == 1 {
-            (0.0, HEIGHT)
-        } else {
-            (-HALF_WIDTH, HALF_WIDTH)
-        };
-        self.pos[axis] = if distance > 0.0 {
-            (self.pos[axis] + high).floor() - high - SKIN
-        } else {
-            (self.pos[axis] + low).floor() + 1.0 - low + SKIN
-        };
-        true
+    /// Is the player deep enough in water to swim?
+    pub fn swimming(&self, world: &World) -> bool {
+        let [x, y, z] = self.pos;
+        world.water_at([x, y + 0.4, z])
     }
 
     /// `walk` is the wanted horizontal velocity (x, z) in blocks per second.
     pub fn update(&mut self, world: &World, walk: [f32; 2], jump: bool, dt: f32) {
-        if jump && self.on_ground {
-            self.velocity_y = JUMP_SPEED;
+        let swimming = self.swimming(world);
+        if swimming {
+            // Water quickly slows any fall down to a gentle sink or rise.
+            let wanted = if jump { SWIM_UP } else { SINK };
+            self.velocity_y = wanted + (self.velocity_y - wanted) * (-10.0 * dt).exp();
+        } else {
+            if jump && self.on_ground {
+                self.velocity_y = JUMP_SPEED;
+            }
+            self.velocity_y = (self.velocity_y - GRAVITY * dt).max(-40.0);
         }
-        self.velocity_y = (self.velocity_y - GRAVITY * dt).max(-40.0);
 
-        self.move_axis(world, 0, walk[0] * dt);
-        self.move_axis(world, 2, walk[1] * dt);
+        let slow = if swimming { WATER_WALK } else { 1.0 };
+        let mut wall = false;
+        for (axis, speed) in [(0, walk[0]), (2, walk[1])] {
+            let distance = speed * slow * dt;
+            wall |= move_box(world, &mut self.pos, HALF_WIDTH, HEIGHT, axis, distance);
+        }
+        // Swimming up against a bank lifts the player onto it.
+        if swimming && jump && wall {
+            self.velocity_y = CLIMB_OUT;
+        }
 
-        if self.move_axis(world, 1, self.velocity_y * dt) {
+        let fall = self.velocity_y * dt;
+        if move_box(world, &mut self.pos, HALF_WIDTH, HEIGHT, 1, fall) {
             self.velocity_y = 0.0;
         }
-        // Look just below the feet. At very high FPS one frame of gravity is
-        // too small to reach the floor, so a collision alone is not reliable.
-        self.on_ground = self.velocity_y <= 0.0 && self.has_floor(world);
-    }
-
-    fn has_floor(&mut self, world: &World) -> bool {
-        let y = self.pos[1];
-        self.pos[1] -= SKIN * 2.0;
-        let floor = self.collides(world);
-        self.pos[1] = y;
-        floor
+        self.on_ground = self.velocity_y <= 0.0 && has_floor(world, self.pos, HALF_WIDTH, HEIGHT);
     }
 }
 
@@ -541,6 +709,119 @@ mod tests {
             }
         }
         w
+    }
+
+    fn stuck(player: &Player, world: &World) -> bool {
+        collides(world, player.pos, HALF_WIDTH, HEIGHT)
+    }
+
+    fn count(w: &World, wanted: impl Fn(Block) -> bool) -> usize {
+        w.blocks.iter().filter(|&&block| wanted(block)).count()
+    }
+
+    #[test]
+    fn worlds_have_contained_water_only_when_asked() {
+        for terrain in [Terrain::Normal, Terrain::Mountains, Terrain::Flat] {
+            for seed in [1, 2, 3, 1234] {
+                let mut options = WorldOptions {
+                    terrain,
+                    ..WorldOptions::default()
+                };
+                let wet = World::generate(seed, options);
+                let water = count(&wet, Block::is_water);
+                assert!(water > 100, "{terrain:?} {seed}: {water}");
+                // Most of the world stays dry land.
+                let dry = (0..SIZE_X)
+                    .flat_map(|x| (0..SIZE_Z).map(move |z| (x, z)))
+                    .filter(|&(x, z)| !wet.get(x, wet.surface(x, z), z).is_water())
+                    .count();
+                assert!(dry > (SIZE_X * SIZE_Z) as usize / 3);
+                assert!(!wet.water_at(Player::spawn(&wet).pos));
+                // Nothing is ready to flow in a new world.
+                for x in 1..SIZE_X - 1 {
+                    for z in 1..SIZE_Z - 1 {
+                        for y in 1..SIZE_Y {
+                            if wet.get(x, y, z).is_water() {
+                                for (dx, dy, dz) in
+                                    [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, -1, 0)]
+                                {
+                                    let next = wet.get(x + dx, y + dy, z + dz);
+                                    assert!(next.is_water() || next.solid());
+                                }
+                            }
+                        }
+                    }
+                }
+                options.water = false;
+                assert_eq!(count(&World::generate(seed, options), Block::is_water), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn swimming_slows_falls_and_climbs_banks() {
+        // A pool from x 8 to 13, three deep, with its banks level with the top.
+        let mut w = flat();
+        for x in 0..SIZE_X {
+            for z in 0..SIZE_Z {
+                for y in 1..4 {
+                    let pool = (8..14).contains(&x);
+                    w.set(x, y, z, if pool { Block::Water } else { Block::Stone });
+                }
+            }
+        }
+        let mut p = Player {
+            pos: [10.5, 12.0, 10.5],
+            velocity_y: 0.0,
+            on_ground: false,
+        };
+        let mut fastest_in_deep: f32 = 0.0;
+        for _ in 0..600 {
+            p.update(&w, [0.0, 0.0], false, 0.016);
+            if p.pos[1] < 2.0 {
+                fastest_in_deep = fastest_in_deep.min(p.velocity_y);
+            }
+        }
+        assert!(p.on_ground && fastest_in_deep > -12.0, "{fastest_in_deep}");
+        for _ in 0..300 {
+            p.update(&w, [0.0, 0.0], true, 0.016);
+        }
+        assert!(p.pos[1] > 2.8, "floats near the top: {}", p.pos[1]);
+        for dt in [0.016, 0.001, 0.05] {
+            let mut swimmer = Player {
+                pos: [10.5, 2.5, 10.5],
+                velocity_y: 0.0,
+                on_ground: false,
+            };
+            for _ in 0..(6.0 / dt) as i32 {
+                swimmer.update(&w, [4.5, 0.0], true, dt);
+            }
+            assert!(
+                swimmer.pos[0] > 15.0 && swimmer.pos[1] >= 4.0,
+                "{:?}",
+                swimmer.pos
+            );
+        }
+    }
+
+    #[test]
+    fn aiming_goes_through_water() {
+        let mut w = flat();
+        w.set(5, 1, 5, Block::Water);
+        let hit = w.raycast([5.5, 3.5, 5.5], [0.0, -1.0, 0.0], 6.0);
+        assert_eq!(hit, Some(([5, 0, 5], Some([5, 1, 5]))));
+        assert!(w.water_at([5.5, 1.5, 5.5]) && !w.water_at([5.5, 1.95, 5.5]));
+        assert_eq!(Block::water(3).water_level(), Some(3));
+        assert_eq!(Block::Glowstone.water_level(), None);
+    }
+
+    #[test]
+    fn rays_find_boxes() {
+        let box_at = |origin, dir| ray_box(origin, dir, [1.0; 3], [2.0; 3]);
+        assert_eq!(box_at([0.0, 1.5, 1.5], [1.0, 0.0, 0.0]), Some(1.0));
+        assert_eq!(box_at([1.5, 1.5, 1.5], [0.0, 1.0, 0.0]), Some(0.0));
+        assert_eq!(box_at([0.0, 1.5, 1.5], [-1.0, 0.0, 0.0]), None);
+        assert_eq!(box_at([0.0, 3.0, 1.5], [1.0, 0.0, 0.0]), None);
     }
 
     #[test]
@@ -650,6 +931,7 @@ mod tests {
             terrain: Terrain::Flat,
             trees: Trees::None,
             flat_height: 5,
+            water: false,
             ..WorldOptions::default()
         };
         let bare = World::generate(5, options);
@@ -698,9 +980,10 @@ mod tests {
                         surface,
                         trees: Trees::Many,
                         flat_height,
+                        ..WorldOptions::default()
                     };
                     let w = World::generate(77, options);
-                    assert!(!Player::spawn(&w).collides(&w));
+                    assert!(!stuck(&Player::spawn(&w), &w));
                     for x in 0..SIZE_X {
                         for z in 0..SIZE_Z {
                             assert_ne!(w.get(x, 0, z), Block::Air);
@@ -717,7 +1000,7 @@ mod tests {
     fn generated_world_is_playable() {
         let w = World::generate(1234, WorldOptions::default());
         let p = Player::spawn(&w);
-        assert!(!p.collides(&w));
+        assert!(!stuck(&p, &w));
         let mut trees = 0;
         for x in 0..SIZE_X {
             for z in 0..SIZE_Z {
