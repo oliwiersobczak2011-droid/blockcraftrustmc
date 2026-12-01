@@ -2,6 +2,7 @@
 
 use crate::{
     inventory::Item,
+    tools::{Kind, Tool},
     world::{Block, EYE_HEIGHT, Mode, Player, World},
 };
 
@@ -82,28 +83,63 @@ impl Vitals {
     }
 }
 
-/// Seconds of holding the mouse button needed to break a block by hand.
-pub fn break_seconds(block: Block) -> f32 {
+/// How long a block resists breaking.
+pub fn hardness(block: Block) -> f32 {
     match block {
-        Block::Torch => 0.05,
-        Block::Leaves => 0.3,
-        Block::Glowstone => 0.5,
-        Block::Sand | Block::Dirt => 0.7,
-        Block::Grass => 0.8,
-        Block::Wood | Block::Planks | Block::Sandstone => 2.0,
-        Block::Stone | Block::StoneBricks | Block::CoalOre => 3.0,
+        Block::Torch => 0.0,
+        Block::Leaves => 0.2,
+        Block::Glowstone => 0.3,
+        Block::Sand | Block::Dirt => 0.5,
+        Block::Grass => 0.6,
+        Block::Sandstone => 0.8,
+        Block::Stone | Block::StoneBricks => 1.5,
+        Block::Wood | Block::Planks => 2.0,
+        Block::CraftingTable => 2.5,
+        Block::CoalOre => 3.0,
         _ => 0.5,
     }
 }
 
-/// The item that falls out of a broken block. In survival some blocks give
-/// something else.
-pub fn dropped(block: Block, mode: Mode) -> Item {
-    match (block, mode) {
-        (Block::Grass, Mode::Survival) => Item::Block(Block::Dirt),
-        (Block::CoalOre, Mode::Survival) => Item::Coal,
-        _ => Item::Block(block),
+/// The kind of tool that breaks a block faster.
+fn best_tool(block: Block) -> Option<Kind> {
+    match block {
+        Block::Stone | Block::Sandstone | Block::StoneBricks | Block::CoalOre => {
+            Some(Kind::Pickaxe)
+        }
+        Block::Wood | Block::Planks | Block::CraftingTable => Some(Kind::Axe),
+        Block::Grass | Block::Dirt | Block::Sand => Some(Kind::Shovel),
+        _ => None,
     }
+}
+
+/// The tool, if it is the right one for the block.
+fn helping(block: Block, tool: Option<Tool>) -> Option<Tool> {
+    tool.filter(|tool| Some(tool.kind) == best_tool(block))
+}
+
+/// Stone blocks give nothing unless a pickaxe breaks them.
+fn gives_item(block: Block, tool: Option<Tool>) -> bool {
+    best_tool(block) != Some(Kind::Pickaxe) || helping(block, tool).is_some()
+}
+
+/// Seconds of holding the mouse button needed to break a block.
+pub fn break_seconds(block: Block, tool: Option<Tool>) -> f32 {
+    let work = if gives_item(block, tool) { 1.5 } else { 5.0 };
+    let speed = helping(block, tool).map_or(1.0, Tool::speed);
+    (hardness(block) * work / speed).max(0.05)
+}
+
+/// The item that falls out of a broken block, if any. In survival some blocks
+/// give something else, or need a tool.
+pub fn dropped(block: Block, mode: Mode, tool: Option<Tool>) -> Option<Item> {
+    if mode == Mode::Creative {
+        return Some(Item::Block(block));
+    }
+    gives_item(block, tool).then_some(match block {
+        Block::Grass => Item::Block(Block::Dirt),
+        Block::CoalOre => Item::Coal,
+        _ => Item::Block(block),
+    })
 }
 
 #[cfg(test)]

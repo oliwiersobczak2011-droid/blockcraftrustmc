@@ -2,7 +2,7 @@
 //! No Bevy here.
 
 /// Names of the PNG files. The order gives each texture its tile number.
-pub const NAMES: [&str; 19] = [
+pub const NAMES: [&str; 23] = [
     "grass_top",
     "grass_side",
     "dirt",
@@ -22,7 +22,14 @@ pub const NAMES: [&str; 19] = [
     "sandstone",
     "stone_bricks",
     "coal_ore",
+    "crafting_table_top",
+    "crafting_table_side",
+    "arm",
+    "sleeve",
 ];
+/// Tiles of the player's arm.
+pub const ARM_TILE: usize = 21;
+pub const SLEEVE_TILE: usize = 22;
 
 pub const MIN_SIZE: u32 = 4;
 pub const MAX_SIZE: u32 = 128;

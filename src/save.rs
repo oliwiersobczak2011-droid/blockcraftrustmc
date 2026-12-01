@@ -15,7 +15,9 @@ use std::{
 };
 
 /// First bytes of every save file. Change it if the format changes.
-const MAGIC: &[u8; 4] = b"BCW4";
+const MAGIC: &[u8; 4] = b"BCW5";
+/// Version 0.9: a 2 x 2 crafting grid in the save.
+const FOURTH_MAGIC: &[u8; 4] = b"BCW4";
 /// Version 0.8: no crafting grid and no items on the ground.
 const THIRD_MAGIC: &[u8; 4] = b"BCW3";
 /// Version 0.5 to 0.7: no mode, health or animals.
@@ -60,7 +62,8 @@ impl Game {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let (magic, mut rest) = bytes.split_first_chunk::<4>()?;
         let version = match magic {
-            MAGIC => 4,
+            MAGIC => 5,
+            FOURTH_MAGIC => 4,
             THIRD_MAGIC => 3,
             SECOND_MAGIC => 2,
             FIRST_MAGIC => 1,
@@ -90,6 +93,8 @@ impl Game {
             inventory
         } else if version < 4 {
             Inventory::read(&take::<{ Inventory::OLD_BYTES }>(&mut rest)?)?
+        } else if version == 4 {
+            Inventory::read(&take::<{ Inventory::POCKET_BYTES }>(&mut rest)?)?
         } else {
             Inventory::read(&take::<{ Inventory::BYTES }>(&mut rest)?)?
         };
@@ -115,6 +120,10 @@ impl Game {
             }
         } else {
             inventory.offer_stack(Block::Water);
+        }
+        // Creative worlds from before crafting tables get one.
+        if version < 5 && mode == Mode::Creative {
+            inventory.offer_stack(Block::CraftingTable);
         }
         let world = World::from_runs(rest)?;
         // Old worlds get their first animals now.
@@ -223,6 +232,7 @@ pub fn save(path: &Path, game: &Game) -> io::Result<()> {
         (FIRST_MAGIC, "old"),
         (SECOND_MAGIC, "v2.old"),
         (THIRD_MAGIC, "v3.old"),
+        (FOURTH_MAGIC, "v4.old"),
     ] {
         let backup = path.with_extension(extension);
         if !backup.exists() && fs::read(path).is_ok_and(|bytes| bytes.starts_with(magic)) {
@@ -304,6 +314,7 @@ pub fn delete(dir: &Path, name: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inventory::SLOTS;
 
     /// A fresh empty folder for one test.
     fn folder(label: &str) -> PathBuf {
@@ -365,6 +376,55 @@ mod tests {
         assert_eq!(loaded.drops.list[0].pos, [10.0, 40.0, 10.0]);
         assert_eq!(loaded.inventory.held, None);
         assert_eq!(loaded.inventory.selected_block(), Some(Block::Wood));
+    }
+
+    #[test]
+    fn version_four_worlds_still_load() {
+        let dir = folder("fourth");
+        let path = path_for(&dir, "Fourth");
+        let mut game = Game::new(8, WorldOptions::default());
+        game.inventory.add(Block::Dirt);
+        game.drops.pop(Block::Sand.into(), [10.0, 40.0, 10.0]);
+        let now = game.encode();
+        let mut inventory = Vec::new();
+        game.inventory.write(&mut inventory);
+        // Five of the nine crafting slots did not exist.
+        let extra = 1 + (SLOTS + 4) * 2;
+        inventory.drain(extra..extra + 5 * 2);
+        assert_eq!(inventory.len(), Inventory::POCKET_BYTES);
+        let mut bytes = FOURTH_MAGIC.to_vec();
+        bytes.extend(&now[4..32]);
+        bytes.extend(inventory);
+        bytes.extend(&now[32 + Inventory::BYTES..]);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let loaded = load(&path).unwrap();
+        assert!(loaded.inventory == game.inventory);
+        assert!(loaded.world == game.world);
+        assert_eq!(loaded.drops.list.len(), 1);
+        save(&path, &loaded).unwrap();
+        assert_eq!(fs::read(path.with_extension("v4.old")).unwrap(), bytes);
+        // A creative world from before gets a crafting table.
+        let options = WorldOptions {
+            mode: Mode::Creative,
+            ..WorldOptions::default()
+        };
+        let mut creative = Game::new(8, options);
+        creative.inventory = Inventory::empty();
+        let now = creative.encode();
+        let mut inventory = Vec::new();
+        creative.inventory.write(&mut inventory);
+        inventory.truncate(Inventory::POCKET_BYTES);
+        let mut bytes = FOURTH_MAGIC.to_vec();
+        bytes.extend(&now[4..32]);
+        bytes.extend(inventory);
+        bytes.extend(&now[32 + Inventory::BYTES..]);
+        let loaded = Game::decode(&bytes).unwrap();
+        assert_eq!(
+            loaded.inventory.selected_block(),
+            Some(Block::CraftingTable)
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

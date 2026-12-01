@@ -20,10 +20,11 @@ pub enum Sound {
     Cow,
     CowHurt,
     Click,
+    ToolBreak,
 }
 
 impl Sound {
-    pub const ALL: [Sound; 15] = [
+    pub const ALL: [Sound; 16] = [
         Sound::Stone,
         Sound::Dirt,
         Sound::Grass,
@@ -39,6 +40,7 @@ impl Sound {
         Sound::Cow,
         Sound::CowHurt,
         Sound::Click,
+        Sound::ToolBreak,
     ];
 
     /// The file name in `data/sounds`, without `.wav` or `.ogg`.
@@ -59,6 +61,7 @@ impl Sound {
             Sound::Cow => "cow",
             Sound::CowHurt => "cow_hurt",
             Sound::Click => "click",
+            Sound::ToolBreak => "tool_break",
         }
     }
 
@@ -67,7 +70,7 @@ impl Sound {
         match block {
             Block::Grass | Block::Leaves => Sound::Grass,
             Block::Dirt => Sound::Dirt,
-            Block::Wood | Block::Planks | Block::Torch => Sound::Wood,
+            Block::Wood | Block::Planks | Block::CraftingTable | Block::Torch => Sound::Wood,
             Block::Sand => Sound::Sand,
             Block::Glowstone => Sound::Glass,
             _ if block.is_water() => Sound::Splash,

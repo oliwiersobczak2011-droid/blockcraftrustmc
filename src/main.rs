@@ -12,6 +12,7 @@ mod crafting;
 mod creatures;
 mod drops;
 mod game;
+mod hand;
 mod hud;
 mod icons;
 mod inventory;
@@ -25,6 +26,8 @@ mod settings;
 mod sounds;
 mod survival;
 mod textures;
+mod tools;
+mod viewmodel;
 mod water;
 mod world;
 
@@ -193,6 +196,7 @@ fn main() {
         .init_resource::<hud::Icons>()
         .init_resource::<creatures::Creatures>()
         .init_resource::<items::DroppedItems>()
+        .init_resource::<viewmodel::ViewModel>()
         .init_resource::<audio::Sounds>()
         .add_systems(Startup, (setup, audio::setup))
         // Menu systems come after gameplay, so a click on a menu button never
@@ -223,6 +227,7 @@ fn main() {
                 overlays,
                 creatures::draw,
                 items::draw,
+                viewmodel::draw,
                 audio::reload,
                 audio::play,
             )
@@ -312,10 +317,15 @@ fn setup(
         Camera3d::default(),
         Projection::from(PerspectiveProjection {
             fov: 70f32.to_radians(),
+            // Very close, so the hand can be drawn just in front of the eyes.
+            near: hand::NEAR,
+            near_clip_plane: Vec4::new(0.0, 0.0, -1.0, -hand::NEAR),
             ..default()
         }),
         Tonemapping::None,
         Transform::default(),
+        // The hand is a child of the camera.
+        Visibility::default(),
     ));
 
     // Crosshair
@@ -663,11 +673,14 @@ fn movement(
     );
 }
 
-/// The mouse buttons: attacking, breaking, eating and placing.
+/// The mouse buttons: attacking, breaking, eating, placing and opening a
+/// crafting table.
 fn interact(
     mut commands: Commands,
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut screen: ResMut<Screen>,
     camera: Single<&Transform, With<Camera3d>>,
     mut session: ResMut<Session>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -679,6 +692,7 @@ fn interact(
         break_held: mouse.pressed(MouseButton::Left),
         use_pressed: mouse.just_pressed(MouseButton::Right),
         use_held: mouse.pressed(MouseButton::Right),
+        sneak: keys.pressed(KeyCode::ShiftLeft),
         infinite_blocks: options.0.infinite_blocks,
     };
     let changed = session.game.act(
@@ -687,6 +701,9 @@ fn interact(
         camera.forward().to_array(),
         time.delta_secs().min(LONGEST_STEP),
     );
+    if session.game.inventory.bench {
+        *screen = Screen::Inventory;
+    }
     if let Some(cell) = changed {
         redraw(
             &mut commands,

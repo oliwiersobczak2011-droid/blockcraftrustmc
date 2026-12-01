@@ -8,21 +8,29 @@ pub const ICON: usize = 64;
 
 /// Pictures for items and the screen that are not blocks, in the order they
 /// follow the block icons.
-pub const ITEM_NAMES: [&str; 7] = [
+pub const ITEM_NAMES: [&str; 15] = [
     "porkchop",
     "beef",
     "stick",
     "coal",
+    "wooden_pickaxe",
+    "wooden_axe",
+    "wooden_shovel",
+    "wooden_sword",
+    "stone_pickaxe",
+    "stone_axe",
+    "stone_shovel",
+    "stone_sword",
     "heart",
     "heart_empty",
     "bubble",
 ];
 /// Places in the list of icons made by `textures::load`.
-pub const HEART: usize = Block::COUNT + 4;
-pub const EMPTY_HEART: usize = Block::COUNT + 5;
-pub const BUBBLE: usize = Block::COUNT + 6;
+pub const HEART: usize = Block::COUNT + 12;
+pub const EMPTY_HEART: usize = Block::COUNT + 13;
+pub const BUBBLE: usize = Block::COUNT + 14;
 /// Made from the two hearts, after the loaded pictures.
-pub const HALF_HEART: usize = Block::COUNT + 7;
+pub const HALF_HEART: usize = Block::COUNT + 15;
 
 /// A texture stretched over a whole icon, keeping sharp pixels.
 pub fn flat(picture: &Picture) -> Vec<u8> {
@@ -104,11 +112,19 @@ mod tests {
 
     #[test]
     fn item_pictures_are_where_items_expect_them() {
-        use crate::inventory::{Food, Item};
+        use crate::{
+            inventory::{Food, Item},
+            tools::Tool,
+        };
         let name = |item: Item| ITEM_NAMES[item.icon() - Block::COUNT];
         assert_eq!(name(Item::Food(Food::Porkchop)), "porkchop");
         assert_eq!(name(Item::Food(Food::Beef)), "beef");
         assert_eq!((name(Item::Stick), name(Item::Coal)), ("stick", "coal"));
+        for index in 0..Tool::COUNT {
+            let tool = Tool::from_index(index).unwrap();
+            let file = tool.name().to_lowercase().replace(' ', "_");
+            assert_eq!(name(Item::Tool(tool)), file);
+        }
         assert_eq!(ITEM_NAMES[HEART - Block::COUNT], "heart");
         assert_eq!(ITEM_NAMES[EMPTY_HEART - Block::COUNT], "heart_empty");
         assert_eq!(ITEM_NAMES[BUBBLE - Block::COUNT], "bubble");

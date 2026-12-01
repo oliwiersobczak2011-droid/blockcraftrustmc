@@ -6,6 +6,7 @@ use crate::{
     mobs::{Herd, Species},
     sounds::Sound,
     survival::{self, MAX_HEALTH, Vitals},
+    tools::{Kind, Tool},
     water::{self, Flow},
     world::{Block, EYE_HEIGHT, Mode, Player, World, WorldOptions, ray_box},
 };
@@ -32,6 +33,8 @@ pub struct Input {
     pub break_held: bool,
     pub use_pressed: bool,
     pub use_held: bool,
+    /// Shift is down: use the held item on a crafting table, don't open it.
+    pub sneak: bool,
     /// The "Infinite blocks" setting. Only creative worlds use it.
     pub infinite_blocks: bool,
 }
@@ -39,12 +42,15 @@ pub struct Input {
 /// Actions that take time.
 #[derive(Default)]
 struct Hands {
-    /// The block being broken and how much of it is done (0 to 1).
-    mining: Option<([i32; 3], f32)>,
+    /// The block being broken, the number of the item used on it and how much
+    /// is done (0 to 1).
+    mining: Option<([i32; 3], Option<u8>, f32)>,
     eating: f32,
     attack_pause: f32,
     /// Time until breaking or eating makes the next noise.
     noise: f32,
+    /// The arm should swing.
+    swing: bool,
 }
 
 /// Everything about one world. The private fields are not saved.
@@ -67,6 +73,8 @@ pub struct Game {
     sounds: Vec<(Sound, f32)>,
     /// Distance walked since the last footstep.
     walked: f32,
+    /// How fast the player walks on the ground right now.
+    pace: f32,
 }
 
 impl Game {
@@ -98,6 +106,7 @@ impl Game {
             water_time: 0.0,
             sounds: Vec::new(),
             walked: 0.0,
+            pace: 0.0,
             world,
         }
     }
@@ -145,7 +154,14 @@ impl Game {
         if !was_swimming && speed_down < -4.0 && self.player.swimming(&self.world) {
             self.play(Sound::Splash, 0.8);
         }
-        self.footsteps(before);
+        let [x, _, z] = self.player.pos;
+        let moved = (x - before[0]).hypot(z - before[2]);
+        self.pace = if self.player.on_ground && dt > 0.0 {
+            moved / dt
+        } else {
+            0.0
+        };
+        self.footsteps(moved);
         if self.survival() {
             let health = self.vitals.health;
             self.vitals.update(&self.world, &self.player, dt);
@@ -177,12 +193,12 @@ impl Game {
         self.flow.step(&mut self.world)
     }
 
-    fn footsteps(&mut self, before: [f32; 3]) {
+    fn footsteps(&mut self, moved: f32) {
         if !self.player.on_ground {
             return;
         }
         let [x, y, z] = self.player.pos;
-        self.walked += (x - before[0]).hypot(z - before[2]);
+        self.walked += moved;
         if self.walked >= STRIDE {
             self.walked = 0.0;
             let under =
@@ -216,6 +232,7 @@ impl Game {
     /// The Q key: drops one item from the hand, or the whole stack.
     pub fn throw_selected(&mut self, all: bool) {
         let stack = self.inventory.take_from(self.inventory.selected, all);
+        self.hands.swing |= stack.is_some();
         self.throw(stack);
     }
 
@@ -248,8 +265,43 @@ impl Game {
     /// How far along breaking or eating is, from 0 to 1.
     pub fn progress(&self) -> Option<f32> {
         match self.hands.mining {
-            Some((_, done)) => Some(done),
-            None => (self.hands.eating > 0.0).then(|| self.hands.eating / EAT_SECONDS),
+            Some((_, _, done)) => Some(done),
+            None => self.eating(),
+        }
+    }
+
+    /// How far along eating is, from 0 to 1.
+    pub fn eating(&self) -> Option<f32> {
+        (self.hands.eating > 0.0).then(|| self.hands.eating / EAT_SECONDS)
+    }
+
+    /// Did the arm start or keep swinging since the last call?
+    pub fn take_swing(&mut self) -> bool {
+        std::mem::take(&mut self.hands.swing)
+    }
+
+    /// How fast the player walks on the ground, in blocks per second.
+    pub fn pace(&self) -> f32 {
+        self.pace
+    }
+
+    fn tool(&self) -> Option<Tool> {
+        match self.inventory.selected_item() {
+            Some(Item::Tool(tool)) => Some(tool),
+            _ => None,
+        }
+    }
+
+    /// Uses up a part of the held tool. Creative tools last forever.
+    fn wear(&mut self, times: u8) {
+        let Some(tool) = self.tool().filter(|_| self.survival()) else {
+            return;
+        };
+        let rest = tool.used(times);
+        self.inventory.slots[self.inventory.selected] =
+            rest.map(|tool| Stack::full(Item::Tool(tool)));
+        if rest.is_none() {
+            self.play(Sound::ToolBreak, 1.0);
         }
     }
 
@@ -268,6 +320,7 @@ impl Game {
         }
         self.hands.attack_pause = (self.hands.attack_pause - dt).max(0.0);
         self.hands.noise = (self.hands.noise - dt).max(0.0);
+        self.hands.swing |= input.break_pressed;
         let block = self.world.raycast(eye, dir, REACH);
         // An animal counts only if no block is in front of it.
         let wall = block.and_then(|(cell, _)| {
@@ -292,21 +345,23 @@ impl Game {
                     changed = self.break_block(cell);
                 }
             } else if input.break_held {
+                let with = self.inventory.selected_item().map(Item::id);
                 let done = match self.hands.mining {
-                    Some((target, done)) if target == cell => done,
+                    Some((target, item, done)) if target == cell && item == with => done,
                     _ => 0.0,
                 };
                 let [x, y, z] = cell;
-                let done = done + dt / survival::break_seconds(self.world.get(x, y, z));
+                let target = self.world.get(x, y, z);
+                let done = done + dt / survival::break_seconds(target, self.tool());
+                self.hands.swing = true;
                 if done >= 1.0 {
                     self.hands.mining = None;
                     changed = self.break_block(cell);
                 } else {
-                    self.hands.mining = Some((cell, done));
+                    self.hands.mining = Some((cell, with, done));
                     if self.hands.noise == 0.0 {
                         self.hands.noise = MINING_NOISE;
-                        let sound = Sound::of_block(self.world.get(x, y, z));
-                        self.play(sound, 0.35);
+                        self.play(Sound::of_block(target), 0.35);
                     }
                 }
             } else {
@@ -314,6 +369,18 @@ impl Game {
             }
         } else {
             self.hands.mining = None;
+        }
+
+        // Using a crafting table opens it.
+        if input.use_pressed && !input.sneak && changed.is_none() && animal.is_none() {
+            if let Some(([x, y, z], _)) = block {
+                if self.world.get(x, y, z) == Block::CraftingTable {
+                    self.let_go();
+                    self.hands.swing = true;
+                    self.inventory.bench = true;
+                    return None;
+                }
+            }
         }
 
         match self.inventory.selected_item() {
@@ -360,11 +427,19 @@ impl Game {
             Species::Cow => Sound::CowHurt,
         };
         self.play_at(cry, [x, y, z]);
-        if self.herd.hit(index, from, ATTACK_DAMAGE).is_some() {
+        let tool = self.tool();
+        let damage = tool.map_or(ATTACK_DAMAGE, Tool::damage);
+        if self.herd.hit(index, from, damage).is_some() {
             for _ in 0..self.herd.meat_count() {
                 self.drops.pop(species.meat().into(), [x, y + 0.4, z]);
             }
         }
+        // Swords are made for this; other tools suffer more.
+        self.wear(if tool.is_some_and(|t| t.kind == Kind::Sword) {
+            1
+        } else {
+            2
+        });
     }
 
     /// Breaks a block, which drops as an item, along with a torch standing on
@@ -376,19 +451,27 @@ impl Game {
         }
         self.remove(block, [x, y, z]);
         self.play(Sound::of_block(block), 0.9);
+        let mut highest = [x, y, z];
         if block.solid() && self.world.get(x, y + 1, z) == Block::Torch {
             self.remove(Block::Torch, [x, y + 1, z]);
-            return Some([x, y + 1, z]);
+            highest = [x, y + 1, z];
         }
-        Some([x, y, z])
+        // Blocks that break at once do not wear a tool.
+        if survival::hardness(block) > 0.0 {
+            let sword = self.tool().is_some_and(|t| t.kind == Kind::Sword);
+            self.wear(if sword { 2 } else { 1 });
+        }
+        Some(highest)
     }
 
     fn remove(&mut self, block: Block, cell: [i32; 3]) {
         let [x, y, z] = cell;
         self.world.set(x, y, z, Block::Air);
         self.flow.touch(cell);
-        let place = [x as f32 + 0.5, y as f32 + 0.3, z as f32 + 0.5];
-        self.drops.pop(survival::dropped(block, self.mode), place);
+        if let Some(item) = survival::dropped(block, self.mode, self.tool()) {
+            let place = [x as f32 + 0.5, y as f32 + 0.3, z as f32 + 0.5];
+            self.drops.pop(item, place);
+        }
     }
 
     /// Places the selected block in an empty or watery cell, if the rules allow
@@ -413,6 +496,7 @@ impl Game {
             self.world.set(x, y, z, block);
             self.flow.touch(cell);
             self.play(Sound::of_block(block), 0.9);
+            self.hands.swing = true;
             if !(infinite && self.mode == Mode::Creative) {
                 self.inventory.use_selected();
             }
@@ -427,6 +511,7 @@ mod tests {
     use crate::{
         inventory::Food,
         mobs::Species,
+        tools::Tier,
         world::{SIZE_X, SIZE_Z},
     };
 
@@ -541,7 +626,7 @@ mod tests {
             frames += 1;
             assert!(survival.progress().is_some() && frames < 200);
         }
-        assert!((75..=85).contains(&frames), "{frames}");
+        assert!((85..=95).contains(&frames), "{frames}");
         assert!(survival.take_sounds().len() >= 3);
         // Grass drops dirt in survival.
         assert_eq!(survival.drops.list[0].stack.item, Block::Dirt.into());
@@ -693,6 +778,124 @@ mod tests {
         game.player.on_ground = false;
         wait(&mut game, 2.0);
         assert!(game.take_sounds().contains(&(Sound::Hurt, 1.0)));
+    }
+
+    fn hold(game: &mut Game, tool: Tool) {
+        game.inventory.slots[0] = Some(Stack::full(Item::Tool(tool)));
+    }
+
+    /// Frames of 0.01 seconds needed to mine the block under the player.
+    fn mine(game: &mut Game, block: Block) -> u32 {
+        game.world.set(50, 0, 50, block);
+        game.drops = Drops::default();
+        let eye = [50.5, 2.6, 50.5];
+        let mut frames = 1;
+        while game.act(hold_left(), eye, DOWN, 0.01).is_none() {
+            frames += 1;
+            assert!(frames < 2000);
+        }
+        frames
+    }
+
+    #[test]
+    fn the_right_tool_is_faster_and_stone_needs_a_pickaxe() {
+        let mut game = game(Mode::Survival);
+        let by_hand = mine(&mut game, Block::Stone);
+        assert!((745..=755).contains(&by_hand), "{by_hand}");
+        assert!(game.drops.list.is_empty());
+        hold(&mut game, Tool::new(Kind::Pickaxe, Tier::Wood));
+        let wooden = mine(&mut game, Block::Stone);
+        assert!((110..=116).contains(&wooden), "{wooden}");
+        assert_eq!(game.drops.list[0].stack.item, Block::Stone.into());
+        hold(&mut game, Tool::new(Kind::Pickaxe, Tier::Stone));
+        assert!(mine(&mut game, Block::Stone) < 60);
+        assert!(mine(&mut game, Block::CoalOre) < 120);
+        assert_eq!(game.drops.list[0].stack.item, Item::Coal);
+        // The wrong tool is no faster, and still wears out.
+        hold(&mut game, Tool::new(Kind::Shovel, Tier::Stone));
+        assert!(mine(&mut game, Block::Wood) > 290);
+        assert_eq!(game.drops.list.len(), 1);
+        assert_eq!(game.tool().map(|t| t.wear), Some(1));
+        assert!(mine(&mut game, Block::Dirt) < 25);
+    }
+
+    #[test]
+    fn tools_wear_out_and_break() {
+        let mut game = game(Mode::Survival);
+        let tool = Tool::new(Kind::Axe, Tier::Wood);
+        hold(&mut game, tool.used(57).unwrap());
+        mine(&mut game, Block::Planks);
+        assert_eq!(game.tool().map(|t| t.wear), Some(58));
+        game.take_sounds();
+        // A torch breaks at once and costs nothing.
+        game.world.set(50, 1, 52, Block::Torch);
+        game.break_block([50, 1, 52]);
+        assert!(game.tool().is_some());
+        mine(&mut game, Block::Planks);
+        assert_eq!(game.inventory.selected_item(), None);
+        assert!(game.take_sounds().contains(&(Sound::ToolBreak, 1.0)));
+        // The last use still gave the block.
+        assert_eq!(game.drops.list[0].stack.item, Block::Planks.into());
+        // Creative tools do not wear.
+        game.mode = Mode::Creative;
+        hold(&mut game, tool);
+        mine_creative(&mut game);
+        assert_eq!(game.tool(), Some(tool));
+    }
+
+    fn mine_creative(game: &mut Game) {
+        game.world.set(50, 0, 50, Block::Wood);
+        let eye = [50.5, 2.6, 50.5];
+        assert!(game.act(click_left(), eye, DOWN, 0.01).is_some());
+    }
+
+    #[test]
+    fn swords_hit_harder() {
+        let mut game = game(Mode::Survival);
+        game.herd.add(Species::Pig, [50.5, 1.001, 48.0]);
+        hold(&mut game, Tool::new(Kind::Sword, Tier::Stone));
+        let eye = [50.5, 1.6, 50.5];
+        game.act(click_left(), eye, NORTH, 0.5);
+        assert_eq!(game.herd.mobs[0].health, 5);
+        assert_eq!(game.tool().map(|t| t.wear), Some(1));
+    }
+
+    #[test]
+    fn a_crafting_table_opens_unless_sneaking() {
+        let mut game = game(Mode::Creative);
+        game.world.set(50, 1, 40, Block::CraftingTable);
+        let eye = [50.5, 3.6, 40.5];
+        assert_eq!(game.act(click_right(), eye, DOWN, 0.01), None);
+        assert!(game.inventory.bench && game.take_swing());
+        assert_eq!(game.world.get(50, 2, 40), Block::Air);
+        game.close_inventory();
+        assert!(!game.inventory.bench);
+        let sneaking = Input {
+            sneak: true,
+            ..click_right()
+        };
+        assert_eq!(game.act(sneaking, eye, DOWN, 0.01), Some([50, 2, 40]));
+        assert!(!game.inventory.bench);
+    }
+
+    #[test]
+    fn the_arm_swings_for_actions_and_pace_follows_walking() {
+        let mut game = game(Mode::Survival);
+        let eye = [50.5, 2.6, 50.5];
+        let up = [0.0, 1.0, 0.0];
+        game.act(Input::default(), eye, up, 0.01);
+        assert!(!game.take_swing());
+        game.act(click_left(), eye, up, 0.01);
+        assert!(game.take_swing() && !game.take_swing());
+        game.act(hold_left(), eye, DOWN, 0.01);
+        assert!(game.take_swing());
+        game.throw_selected(false);
+        assert!(!game.take_swing());
+        game.step([0.0; 2], false, 0.02);
+        game.step([4.5, 0.0], false, 0.02);
+        assert!((game.pace() - 4.5).abs() < 0.1, "{}", game.pace());
+        game.step([0.0; 2], false, 0.02);
+        assert_eq!(game.pace(), 0.0);
     }
 
     #[test]

@@ -4,8 +4,8 @@ use crate::{
     Screen, Session,
     icons::{BUBBLE, EMPTY_HEART, HALF_HEART, HEART},
     inventory::{
-        ARROW, HOTBAR, Inventory, PANEL_HEIGHT, PANEL_WIDTH, RESULT, SLOT, SLOTS, Stack, on_panel,
-        slot_at, slot_position,
+        HOTBAR, Inventory, Item, PANEL_WIDTH, RESULT, SLOT, Stack, arrow_position, grid_left,
+        on_panel, panel_height, slot_at, slot_position,
     },
     survival::{MAX_AIR, MAX_HEALTH},
 };
@@ -55,11 +55,11 @@ struct Bars {
 pub struct Drawn(Option<(Screen, Inventory, Option<usize>, Option<Bars>)>);
 
 /// The mouse position, measured from the inventory panel's top left corner.
-fn panel_point(window: &Window) -> Option<[f32; 2]> {
+fn panel_point(window: &Window, bench: bool) -> Option<[f32; 2]> {
     let mouse = window.cursor_position()?;
     let corner = Vec2::new(
         (window.width() - PANEL_WIDTH) / 2.0,
-        (window.height() - PANEL_HEIGHT) / 2.0,
+        (window.height() - panel_height(bench)) / 2.0,
     );
     Some((mouse - corner).to_array())
 }
@@ -75,12 +75,18 @@ fn contents(inventory: &Inventory, slot: usize) -> Option<Stack> {
 
 /// Mouse and keys while the inventory is open.
 pub fn inventory_input(
+    screen: Res<Screen>,
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut session: ResMut<Session>,
 ) {
-    let Some(point) = panel_point(&window) else {
+    // The click that opened a crafting table is not a click on a slot.
+    if screen.is_changed() {
+        return;
+    }
+    let bench = session.game.inventory.bench;
+    let Some(point) = panel_point(&window, bench) else {
         return;
     };
     let left = mouse.just_pressed(MouseButton::Left);
@@ -90,13 +96,13 @@ pub fn inventory_input(
     let drop = keys.just_pressed(KeyCode::KeyQ);
     let game = &mut session.game;
     // A click next to the panel drops what the mouse carries.
-    if !on_panel(point) {
+    if !on_panel(point, bench) {
         if left || right {
             game.throw_held(left);
         }
         return;
     }
-    let Some(slot) = slot_at(point) else {
+    let Some(slot) = slot_at(point, bench) else {
         return;
     };
     if slot == RESULT {
@@ -158,7 +164,7 @@ pub fn draw_items(
     };
     let inventory = &session.game.inventory;
     let hovered = if *screen == Screen::Inventory {
-        panel_point(&window).and_then(slot_at)
+        panel_point(&window, inventory.bench).and_then(|point| slot_at(point, inventory.bench))
     } else {
         None
     };
@@ -313,6 +319,8 @@ fn draw_inventory(
         BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
         GlobalZIndex(20),
     ));
+    let bench = inventory.bench;
+    let height = panel_height(bench);
     commands
         .spawn((
             ItemUi,
@@ -322,11 +330,11 @@ fn draw_inventory(
                 top: Val::Percent(50.0),
                 margin: UiRect {
                     left: Val::Px(-PANEL_WIDTH / 2.0),
-                    top: Val::Px(-PANEL_HEIGHT / 2.0),
+                    top: Val::Px(-height / 2.0),
                     ..default()
                 },
                 width: Val::Px(PANEL_WIDTH),
-                height: Val::Px(PANEL_HEIGHT),
+                height: Val::Px(height),
                 ..default()
             },
             BackgroundColor(PANEL),
@@ -335,22 +343,25 @@ fn draw_inventory(
         .with_children(|panel| {
             // Raised edges.
             rect(panel, 0.0, 0.0, PANEL_WIDTH, 4.0, EDGE_LIGHT);
-            rect(panel, 0.0, 0.0, 4.0, PANEL_HEIGHT, EDGE_LIGHT);
-            rect(panel, 0.0, PANEL_HEIGHT - 4.0, PANEL_WIDTH, 4.0, EDGE_DARK);
-            rect(panel, PANEL_WIDTH - 4.0, 0.0, 4.0, PANEL_HEIGHT, EDGE_DARK);
-            panel.spawn(area(18.0, 9.0, 200.0, 24.0)).with_child(text(
-                "Inventory",
-                20.0,
-                EDGE_DARK,
-            ));
-            let [grid, _] = slot_position(SLOTS);
+            rect(panel, 0.0, 0.0, 4.0, height, EDGE_LIGHT);
+            rect(panel, 0.0, height - 4.0, PANEL_WIDTH, 4.0, EDGE_DARK);
+            rect(panel, PANEL_WIDTH - 4.0, 0.0, 4.0, height, EDGE_DARK);
+            let title = if bench { "Crafting table" } else { "Inventory" };
             panel
-                .spawn(area(grid + 2.0, 9.0, 200.0, 24.0))
-                .with_child(text("Crafting", 20.0, EDGE_DARK));
-            arrow(panel, ARROW);
+                .spawn(area(18.0, 9.0, 200.0, 24.0))
+                .with_child(text(title, 20.0, EDGE_DARK));
+            // The small grid gets its own name.
+            if !bench {
+                panel
+                    .spawn(area(grid_left(bench) + 2.0, 9.0, 200.0, 24.0))
+                    .with_child(text("Crafting", 20.0, EDGE_DARK));
+            }
+            arrow(panel, arrow_position(bench));
             // Every slot, and the crafting result after the last one.
             for slot in 0..=RESULT {
-                let [x, y] = slot_position(slot);
+                let Some([x, y]) = slot_position(slot, bench) else {
+                    continue;
+                };
                 let fill = if hovered == Some(slot) {
                     SLOT_HOVER
                 } else {
@@ -415,7 +426,7 @@ fn draw_pointer(
                 BackgroundColor(Color::srgba(0.08, 0.02, 0.14, 0.94)),
                 GlobalZIndex(30),
             ))
-            .with_child(text(stack.item.name(), 16.0, Color::WHITE));
+            .with_child(text(&label(stack.item), 16.0, Color::WHITE));
     }
 }
 
@@ -460,10 +471,32 @@ fn text(content: &str, size: f32, color: Color) -> (Text, TextFont, TextColor) {
     )
 }
 
-/// An item picture with its count in the bottom right corner.
+/// The name of an item, and for a tool how many uses it has left.
+fn label(item: Item) -> String {
+    match item {
+        Item::Tool(tool) => {
+            let uses = tool.max_uses().saturating_sub(tool.wear);
+            format!("{}  ({uses}/{})", item.name(), tool.max_uses())
+        }
+        _ => item.name().to_string(),
+    }
+}
+
+/// An item picture with its count in the bottom right corner, or for a used
+/// tool a bar that shows how much is left of it.
 fn item(parent: &mut ChildSpawnerCommands, icons: &Icons, stack: Stack, x: f32, y: f32, size: f32) {
     if let Some(icon) = icons.0.get(stack.item.icon()) {
         parent.spawn((area(x, y, size, size), ImageNode::new(icon.clone())));
+    }
+    if let Item::Tool(tool) = stack.item {
+        if tool.wear > 0 {
+            // From green to red as the tool wears out.
+            let left = 1.0 - f32::from(tool.wear) / f32::from(tool.max_uses());
+            let color = Color::srgb((2.0 - left * 2.0).min(1.0), (left * 2.0).min(1.0), 0.0);
+            let below = y + size - 4.0;
+            rect(parent, x + 2.0, below, size - 4.0, 5.0, Color::BLACK);
+            rect(parent, x + 2.0, below, (size - 4.0) * left, 3.0, color);
+        }
     }
     if stack.count > 1 {
         let count = stack.count.to_string();

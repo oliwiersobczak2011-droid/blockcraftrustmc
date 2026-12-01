@@ -82,7 +82,11 @@ dist\
       torch.png        glowstone.png    water.png
       pig.png          pig_face.png     cow.png          cow_face.png
       planks.png       sandstone.png    stone_bricks.png coal_ore.png
+      crafting_table_top.png            crafting_table_side.png
+      arm.png          sleeve.png
       porkchop.png     beef.png         stick.png        coal.png
+      wooden_pickaxe.png  wooden_axe.png  wooden_shovel.png  wooden_sword.png
+      stone_pickaxe.png   stone_axe.png   stone_shovel.png   stone_sword.png
       heart.png        heart_empty.png  bubble.png
 ```
 
@@ -96,6 +100,9 @@ dist\
   drawn partly see-through by the game; other blocks cannot be.
 - `pig.png` and `cow.png` cover the whole animal. `pig_face.png` and
   `cow_face.png` are the front of the head.
+- `arm.png` is the skin of your hand and `sleeve.png` the rest of the arm.
+- Draw tools with the handle at the bottom left and the head at the top right.
+  The same picture is used in the inventory and in your hand.
 - The half heart is made from the left half of `heart.png` and the right half of
   `heart_empty.png`.
 - `grass_side.png` is drawn upright. `dirt.png` is also the underside of grass.
@@ -119,6 +126,7 @@ The sounds are in `dist\data\sounds`. Replace them with your own.
 | `hurt` | You get hurt |
 | `eat` | Eating |
 | `pickup` | Picking up an item |
+| `tool_break` | A tool wears out |
 | `pig`, `cow` | Now and then, from a nearby animal |
 | `pig_hurt`, `cow_hurt` | Hitting an animal |
 | `click` | Pressing a menu button |
@@ -188,14 +196,15 @@ In survival:
 - You can stay under water for 15 seconds. Then you lose a heart every second.
 - Health does not come back by itself. Hold the right button with meat in your
   hand to eat it: one piece restores 2 hearts.
-- Breaking times: leaves are quick, wood and planks take 2 seconds, stone 3.
-  There are no tools yet. Grass gives dirt, and coal ore gives coal.
+- Tools make breaking faster (see Tools). **Stone, sandstone, stone bricks and
+  coal ore give nothing unless you break them with a pickaxe.**
+- Grass gives dirt, and coal ore gives coal.
 - When you die you can respawn at the start point. You keep your items.
 
 ## Animals
 
-- Pigs and cows wander on land. Click them to hit; 5 hits kill one, and it runs
-  away when hit.
+- Pigs and cows wander on land. Click them to hit, and they run away. It takes
+  5 hits by hand, 3 with a wooden sword or 2 with a stone sword.
 - A pig drops 1 to 3 raw porkchops, a cow 1 to 3 raw beef. Walk to the meat to
   pick it up.
 - When few are left, new ones appear far from you.
@@ -233,26 +242,76 @@ The world keeps running while the inventory is open.
 
 Older worlds still load. Their land does not change, so make a new world to get
 coal. Worlds from before 0.8.0 open as creative worlds with animals added, and
-get water in a free slot. The first save keeps a copy of the old file (`.old`,
-`.v2.old` or `.v3.old`). Older versions of the game cannot open a world saved by
-this one.
+get water in a free slot. Creative worlds from before 0.10.0 get a crafting
+table in a free slot. The first save keeps a copy of the old file (`.old`,
+`.v2.old`, `.v3.old` or `.v4.old`). Older versions of the game cannot open a
+world saved by this one.
 
 ## Crafting
 
-Open the inventory (E) and put items into the 2 x 2 grid. The result appears
-right of the arrow. Click it to take it, or Shift + click to craft as many as
-fit. Closing the inventory puts the grid back; what does not fit is dropped.
+There are two crafting grids:
+
+- **Inventory (E):** 2 x 2.
+- **Crafting table:** 3 x 3. Place the table and **right click** it. Hold
+  **left Shift** while right clicking to place a block against it.
+
+The result appears right of the arrow. Click it to take it, or Shift + click to
+craft as many as fit. Closing the screen puts the grid back; what does not fit
+is dropped.
 
 | You need | Shape | You get |
 |---|---|---|
 | 1 wood log | any slot | 4 planks |
+| 4 planks | a 2 x 2 square | 1 crafting table |
 | 2 planks | one above the other | 4 sticks |
 | 1 coal, 1 stick | coal above the stick | 4 torches |
-| 4 sand | fill the grid | 1 sandstone |
-| 4 stone | fill the grid | 4 stone bricks |
+| 4 sand | a 2 x 2 square | 1 sandstone |
+| 4 stone | a 2 x 2 square | 4 stone bricks |
+
+Tools need the crafting table. `M` is planks (wooden tool) or stone (stone tool),
+`S` is a stick, `.` is empty. A shape can also be mirrored.
+
+```
+Pickaxe    Axe     Shovel    Sword
+ M M M     M M       M         M
+ . S .     M S       S         M
+ . S .     . S       S         S
+```
 
 Coal ore is in the stone underground, **only in worlds created with version 0.9.0
-or newer**. There is no crafting table yet. New recipes go in `src/crafting.rs`.
+or newer**. New recipes go in `src/crafting.rs`.
+
+## Tools
+
+| Tool | Faster on |
+|---|---|
+| Pickaxe | Stone, sandstone, stone bricks, coal ore |
+| Axe | Wood, planks, crafting table |
+| Shovel | Grass, dirt, sand |
+| Sword | Nothing, but hits animals hardest |
+
+Seconds to break a block in survival:
+
+| Block | Hand | Wooden tool | Stone tool |
+|---|---|---|---|
+| Dirt, sand | 0.8 | 0.4 | 0.2 |
+| Wood, planks | 3.0 | 1.5 | 0.8 |
+| Stone | 7.5 (no item) | 1.1 | 0.6 |
+| Coal ore | 15 (no item) | 2.3 | 1.1 |
+
+- A wooden tool lasts 59 uses, a stone tool 131. Breaking a block costs 1 use
+  (2 with a sword), and hitting an animal 1 with a sword, 2 with other tools.
+- A bar under the picture shows how worn a tool is. Tools do not stack.
+- Creative mode has one of each tool and does not wear them out.
+
+**Getting started in survival:** break wood, craft planks in the inventory, craft
+a crafting table, then craft sticks. Place the table, make a wooden pickaxe, and
+mine stone for better tools.
+
+## Your hand
+
+Your arm and the item you hold are shown on the right. It swings when you break,
+hit or place, bobs when you walk and moves to your mouth when you eat.
 
 ## Chat and commands
 
@@ -288,7 +347,8 @@ Open them from the main menu or the pause menu.
 | Shift (left) | Sprint |
 | Space | Jump, or swim up |
 | Left button | Break a block (hold in survival), hit an animal |
-| Right button | Place a block, or hold to eat |
+| Right button | Place a block, use a crafting table, or hold to eat |
+| Shift + right button | Place a block against a crafting table |
 | 1 - 9, mouse wheel | Choose a hotbar slot |
 | E | Open or close the inventory |
 | Q (Ctrl + Q) | Drop one item (the stack) |
@@ -306,6 +366,9 @@ and the selected block. Vsync is off, so FPS is not capped by the game
 - `src/crafting.rs`, `src/drops.rs`: recipes and items on the ground (no Bevy)
 - `src/chat.rs`, `src/commands.rs`: chat messages and commands (no Bevy)
 - `src/sounds.rs`: the list of sounds (no Bevy)
+- `src/tools.rs`: tool speed, damage and wear (no Bevy)
+- `src/hand.rs`: how the hand is held and moves (no Bevy)
+- `src/viewmodel.rs`: draws the hand
 - `src/audio.rs`, `src/items.rs`, `src/chat_ui.rs`: play sounds, draw dropped
   items and the chat
 - `src/water.rs`, `src/survival.rs`, `src/mobs.rs`: flowing water, health, pigs

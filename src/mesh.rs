@@ -155,6 +155,17 @@ fn corner_color(
 
 impl MeshData {
     /// Adds a square made of two triangles.
+    /// Adds another shape to this one.
+    fn append(&mut self, other: MeshData) {
+        let start = self.positions.len() as u32;
+        self.positions.extend(other.positions);
+        self.normals.extend(other.normals);
+        self.colors.extend(other.colors);
+        self.uvs.extend(other.uvs);
+        self.indices
+            .extend(other.indices.into_iter().map(|i| start + i));
+    }
+
     fn square(
         &mut self,
         corners: [[f32; 3]; 4],
@@ -383,6 +394,57 @@ pub fn flat_mesh(size: f32) -> MeshData {
     mesh
 }
 
+/// The player's arm, standing upright around its middle: a sleeve below, the
+/// bare arm and hand above.
+pub fn arm_mesh() -> MeshData {
+    let mut mesh = cuboid([0.0, 0.17, 0.0], [0.22, 0.56, 0.22], |_| atlas::ARM_TILE);
+    mesh.append(cuboid([0.0, -0.43, 0.0], [0.25, 0.64, 0.25], |_| {
+        atlas::SLEEVE_TILE
+    }));
+    mesh
+}
+
+/// A picture of `width` x `width` pixels as a flat solid, for the item in the
+/// player's hand. It is one unit wide and high, and a sixteenth thick. Its UVs
+/// point into the picture itself.
+pub fn sprite_mesh(rgba: &[u8], width: usize) -> MeshData {
+    const HALF: f32 = 1.0 / 32.0;
+    const SIDE: f32 = 0.7;
+    let mut mesh = MeshData::default();
+    let solid = |x: i32, y: i32| {
+        let inside = (0..width as i32).contains(&x) && (0..width as i32).contains(&y);
+        inside && rgba[(y as usize * width + x as usize) * 4 + 3] >= 128
+    };
+    // The front and the back show the whole picture; its holes stay holes.
+    for (dir, _, corners) in [FACES[4], FACES[5]] {
+        let z = HALF * dir[2] as f32;
+        let points = corners.map(|c| [c[0] - 0.5, c[1] - 0.5, z]);
+        let uvs = corners.map(|c| [c[0], 1.0 - c[1]]);
+        mesh.square(points, dir, [[1.0; 3]; 4], uvs);
+    }
+    // Thin walls around the outline.
+    let step = 1.0 / width as f32;
+    for y in 0..width as i32 {
+        for x in 0..width as i32 {
+            if !solid(x, y) {
+                continue;
+            }
+            let low = [x as f32 * step - 0.5, 0.5 - (y + 1) as f32 * step, -HALF];
+            let size = [step, step, HALF * 2.0];
+            let uv = [(x as f32 + 0.5) * step, (y as f32 + 0.5) * step];
+            for (dir, _, corners) in &FACES[..4] {
+                // Rows of the picture count downwards.
+                if solid(x + dir[0], y - dir[1]) {
+                    continue;
+                }
+                let points = corners.map(|c| std::array::from_fn(|a| low[a] + c[a] * size[a]));
+                mesh.square(points, *dir, [[SIDE; 3]; 4], [uv; 4]);
+            }
+        }
+    }
+    mesh
+}
+
 /// The chunks that look different after the block at (x, z) changes, not
 /// counting changes of light (see `Light::changed_chunks`).
 pub fn chunks_to_rebuild(x: i32, z: i32) -> Vec<(i32, i32)> {
@@ -498,6 +560,32 @@ mod tests {
         assert_eq!(flat.indices.len(), 6);
         assert_outwards(&flat);
         assert!(flat.uvs.contains(&[0.0, 0.0]) && flat.uvs.contains(&[1.0, 1.0]));
+    }
+
+    #[test]
+    fn the_arm_is_two_boxes() {
+        let arm = arm_mesh();
+        assert_eq!(arm.indices.len(), 72);
+        assert_outwards(&arm);
+        assert_eq!(arm.positions.len(), 48);
+    }
+
+    #[test]
+    fn held_pictures_get_walls_around_their_outline() {
+        // Two pixels side by side in the middle of a 4 x 4 picture.
+        let mut rgba = vec![0u8; 64];
+        for x in [1, 2] {
+            rgba[(4 + x) * 4 + 3] = 255;
+        }
+        let sprite = sprite_mesh(&rgba, 4);
+        // Front, back, and six walls.
+        assert_eq!(sprite.indices.len(), 8 * 6);
+        assert_outwards(&sprite);
+        for p in &sprite.positions[8..] {
+            assert!(p[0].abs() <= 0.25 && (0.0..=0.25).contains(&p[1]), "{p:?}");
+        }
+        assert!(sprite.uvs[8..].iter().all(|uv| uv[1] == 0.375));
+        assert_eq!(sprite_mesh(&[0; 64], 4).indices.len(), 12);
     }
 
     #[test]

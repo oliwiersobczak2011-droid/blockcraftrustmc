@@ -1,7 +1,7 @@
 //! Items lying on the ground. No Bevy here.
 
 use crate::{
-    inventory::{Inventory, Item, STACK, Stack},
+    inventory::{Inventory, Item, Stack},
     world::{World, collides, has_floor, move_box},
 };
 
@@ -132,7 +132,7 @@ impl Drops {
                 let (a, b) = (&self.list[i], &self.list[j]);
                 let apart: f32 = (0..3).map(|k| (a.pos[k] - b.pos[k]).powi(2)).sum();
                 if a.stack.item == b.stack.item
-                    && a.stack.count + b.stack.count <= STACK
+                    && a.stack.count + b.stack.count <= a.stack.item.max_stack()
                     && apart < MERGE_DISTANCE * MERGE_DISTANCE
                 {
                     let other = self.list.remove(j);
@@ -148,12 +148,13 @@ impl Drops {
         }
     }
 
-    /// A count, then item, number, position and age of each.
+    /// A count, then the stack (see `Stack::to_bytes`), position and age of
+    /// each.
     pub fn write(&self, out: &mut Vec<u8>) {
         let count = self.list.len().min(LIMIT);
         out.extend((count as u16).to_le_bytes());
         for loose in &self.list[..count] {
-            out.extend([loose.stack.item.id(), loose.stack.count]);
+            out.extend(Stack::to_bytes(Some(loose.stack)));
             let [x, y, z] = loose.pos;
             for value in [x, y, z, loose.age] {
                 out.extend(value.to_le_bytes());
@@ -171,18 +172,14 @@ impl Drops {
         let (data, rest) = rest.split_at(count * EACH);
         let mut drops = Drops::default();
         for entry in data.chunks_exact(EACH) {
-            let item = Item::from_id(entry[0])?;
-            let count = entry[1];
-            if count == 0 || count > STACK {
-                return None;
-            }
+            let stack = Stack::from_bytes([entry[0], entry[1]])??;
             let number = |at: usize| {
                 let value =
                     f32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]]);
                 value.is_finite().then_some(value)
             };
             let pos = [number(2)?, number(6)?, number(10)?];
-            drops.add(Stack { item, count }, pos, [0.0; 3], POP_DELAY);
+            drops.add(stack, pos, [0.0; 3], POP_DELAY);
             if let Some(last) = drops.list.last_mut() {
                 last.age = number(14)?;
             }

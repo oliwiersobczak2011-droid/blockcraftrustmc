@@ -31,6 +31,7 @@ pub enum Block {
     Sandstone,
     StoneBricks,
     CoalOre,
+    CraftingTable,
 }
 
 /// Height of a water source's surface inside its block.
@@ -43,7 +44,7 @@ pub fn water_height(level: u8) -> f32 {
 
 impl Block {
     /// All blocks, in the order of their numbers in save files.
-    const ALL: [Block; 21] = [
+    const ALL: [Block; 22] = [
         Block::Air,
         Block::Grass,
         Block::Dirt,
@@ -65,6 +66,7 @@ impl Block {
         Block::Sandstone,
         Block::StoneBricks,
         Block::CoalOre,
+        Block::CraftingTable,
     ];
 
     pub fn from_id(id: u8) -> Option<Block> {
@@ -108,6 +110,10 @@ impl Block {
             (Block::Sandstone, _) => 16,
             (Block::StoneBricks, _) => 17,
             (Block::CoalOre, _) => 18,
+            (Block::CraftingTable, 1) => 19,
+            (Block::CraftingTable, 0) => 20,
+            // Underneath it is just planks.
+            (Block::CraftingTable, _) => 15,
             // The water blocks.
             _ => 10,
         }
@@ -153,6 +159,7 @@ impl Block {
             Block::Sandstone => "Sandstone",
             Block::StoneBricks => "Stone bricks",
             Block::CoalOre => "Coal ore",
+            Block::CraftingTable => "Crafting table",
             _ => "Water",
         }
     }
